@@ -261,6 +261,13 @@ final class DocumentPipeline
         // NULL (noch nicht festgelegt, Migration 0046) gilt als Brutto.
         $pricesIncludeTax = ($shopRow['shopify_prices_include_tax'] ?? null) === null || (int) $shopRow['shopify_prices_include_tax'] === 1;
 
+        // Unvollstaendig gelesene Positionsliste (mehr Positionen als eine Seite): kein Beleg.
+        if (OrderPreparer::hasMoreLineItems($orderRow)) {
+            $out['error'] = 'Die Bestellung hat mehr Positionen, als gelesen werden konnten -- Beleg zur Sicherheit nicht angelegt.';
+            $out['notes'] = $notes;
+            return $out;
+        }
+
         $preparer = new OrderPreparer();
         $preparedOrder = $preparer->prepare($orderRow, $pricesIncludeTax, $comparisonKey, $articleResolver);
         foreach ($preparedOrder['notes'] as $note) {

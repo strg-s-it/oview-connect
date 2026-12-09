@@ -56,6 +56,35 @@ final class OrderPreparer
     }
 
     /**
+     * Steuerbetrag einer Bestellposition: Summe ALLER Steuerzeilen (Feld line_tax_total, Migration 0117).
+     * Nach "Bestellung bearbeiten" (Menge erhoeht) legt Shopify eine zweite Steuerzeile an die
+     * Position (z.B. 4,79 + 1,20, Bestellung #12238); "line_tax_amount" liest nur die erste. Fehlt
+     * das Summenfeld (Migration fehlt, aelterer Cache-Datensatz), gilt wie bisher die erste Zeile.
+     *
+     * @param array<string, mixed> $lineItem
+     */
+    public static function lineTaxAmount(array $lineItem): float
+    {
+        if (isset($lineItem['line_tax_total']) && is_numeric($lineItem['line_tax_total'])) {
+            return (float) $lineItem['line_tax_total'];
+        }
+
+        return (float) ($lineItem['line_tax_amount'] ?? 0);
+    }
+
+    /**
+     * Hat Shopify mehr Positionen, als gelesen wurden (Feld line_items_has_more, Migration 0117)?
+     * Dann fehlen Positionen -- eine Rechnung waere unvollstaendig (Bestellung #12144: nur die ersten
+     * 50 von mehr als 50 Positionen).
+     *
+     * @param array<string, mixed> $orderRow
+     */
+    public static function hasMoreLineItems(array $orderRow): bool
+    {
+        return filter_var($orderRow['line_items_has_more'] ?? false, FILTER_VALIDATE_BOOLEAN);
+    }
+
+    /**
      * @param array<string, mixed> $orderRow
      * @param bool $pricesIncludeTax connect_shops.shopify_prices_include_tax (NULL gilt als true)
      * @param ?callable(string): ?array{id: string, name: ?string} $articleResolver Vergleichswert der Position -> ID
@@ -64,6 +93,11 @@ final class OrderPreparer
      */
     public function prepare(array $orderRow, bool $pricesIncludeTax, ?string $comparisonKey = null, ?callable $articleResolver = null): array
     {
+        // Sicherheitsnetz: nie mit einer unvollstaendigen Positionsliste weiterarbeiten.
+        if (self::hasMoreLineItems($orderRow)) {
+            throw new \RuntimeException('Die Bestellung hat mehr Positionen, als gelesen werden konnten. Beleg zur Sicherheit nicht angelegt.');
+        }
+
         $lines = [];
         $notes = [];
         $computedTotalTax = 0.0;
@@ -78,12 +112,12 @@ final class OrderPreparer
             if ($quantity <= 0) {
                 continue;
             }
-            // Bearbeitete Bestellung (Menge reduziert): Shopify meldet Steuer und
-            // Rabatt-Zuteilungen je Position vermutlich fuer die URSPRUENGLICHE Menge
-            // -> anteilig auf die aktuelle Menge umrechnen. Stimmt die Annahme nicht,
-            // fangen Steuer- und Betrags-Kontrolle es ab (Rechnung wird nicht angelegt).
-            $originalQuantity = (float) ($lineItem['line_quantity'] ?? 0);
-            $scale = $originalQuantity > 0 && $quantity < $originalQuantity ? $quantity / $originalQuantity : 1.0;
+            // Bearbeitete Bestellung (Menge geaendert): Shopify meldet Steuer und
+            // Rabatt-Zuteilungen je Position bereits fuer die AKTUELLE Menge. Frueher wurden sie
+            // hier anteilig herunter gerechnet (Annahme "Werte gelten fuer die urspruengliche
+            // Menge") -- falsch, siehe Bestellung #12292: Steuer und Rabatt wurden halbiert, die
+            // Steuer-Kontrolle schlug mit 0,62 EUR Differenz an. Die Werte werden daher unveraendert
+            // uebernommen.
 
             // line_name = Produkttitel MIT Variante ("Katze - Mittel", Migration
             // 0066), faellt fuer aeltere Cache-Datensaetze auf den reinen Titel zurueck.
@@ -104,11 +138,12 @@ final class OrderPreparer
             // Summe faengt die Betrags-Kontrolle ab.
             $hasAllocations = array_key_exists('line_discount_1', $lineItem);
             if ($hasAllocations) {
-                $lineDiscount = round((
+                $lineDiscount = round(
                     (float) ($lineItem['line_discount_1'] ?? 0)
                     + (float) ($lineItem['line_discount_2'] ?? 0)
-                    + (float) ($lineItem['line_discount_3'] ?? 0)
-                ) * $scale, 2);
+                    + (float) ($lineItem['line_discount_3'] ?? 0),
+                    2
+                );
                 $lineTotal = round(((float) ($lineItem['line_price'] ?? 0)) * $quantity - $lineDiscount, 2);
             } else {
                 $lineTotal = round(((float) ($lineItem['line_discounted_price'] ?? $lineItem['line_price'] ?? 0)) * $quantity, 2);
@@ -117,7 +152,7 @@ final class OrderPreparer
             // Rabattbetrag VOR der Netto->Brutto-Umrechnung (beide Werte in Shopifys Preisbasis).
             $discountAmount = max(0.0, round($unitPriceOriginal * $quantity - $lineTotal, 2));
             $taxRateFraction = (float) ($lineItem['line_tax_rate'] ?? 0);
-            $taxAmount = round((float) ($lineItem['line_tax_amount'] ?? 0) * $scale, 2);
+            $taxAmount = round(self::lineTaxAmount($lineItem), 2);
 
             // Live beobachtet (Migration 0062, Bestellung #1218/Shop 3bnyc1-n9):
             // Shopify liefert fuer eine "taxable": false-Position TROTZDEM einen

@@ -397,6 +397,13 @@ final class GenericHttpConnector implements ConnectorInterface
             return null;
         }
 
+        // Verschachtelte Liste mit mehr Eintraegen als eine Seite (z.B. Shopify-Bestellung mit mehr
+        // als 50 Positionen): weitere Seiten nachladen und zusammenfuehren.
+        $nestedPages = $operation->staticParams['_nested_pages'] ?? null;
+        if (is_array($nestedPages) && $this->requestFormat === 'json') {
+            $row = $this->appendNestedPages($operation, $objectKey, $params, $row, $nestedPages);
+        }
+
         // "node" ist die GraphQL-Alias-Konvention (siehe Migration 0017/0018,
         // Shopify/MGM): per Alias umbenanntes, nicht gefundenes Feld liefert
         // null (z.B. Produkt in Shopify geloescht) -- als "nicht gefunden"
@@ -410,6 +417,68 @@ final class GenericHttpConnector implements ConnectorInterface
         }
 
         return self::mapRowToFields($row, $object, $this->requestFormat);
+    }
+
+    /**
+     * Laedt weitere Seiten einer verschachtelten GraphQL-Liste nach (readOne() hat sonst keine
+     * Pagination). Konfiguration in static_params der read_one-Operation:
+     *   "_nested_pages": {"connection": "node.lineItems", "cursor_variable": "lineCursor", "max_pages": 10}
+     * "connection" = Pfad der Connection (mit "edges" und "pageInfo") in der Zeile, "cursor_variable" =
+     * Name der GraphQL-Variable fuer "after:". Die Edges aller Seiten werden zusammengefuehrt; bleibt
+     * pageInfo.hasNextPage nach max_pages wahr, bleibt es im Datensatz wahr (der Aufrufer kann das
+     * erkennen, siehe OrderPreparer: Feld line_items_has_more).
+     *
+     * @param array<string, mixed> $params
+     * @param array<string, mixed> $row
+     * @param array<string, mixed> $config
+     * @return array<string, mixed>
+     */
+    private function appendNestedPages(OperationDefinition $operation, string $objectKey, array $params, array $row, array $config): array
+    {
+        $connectionPath = trim((string) ($config['connection'] ?? ''));
+        $variable = trim((string) ($config['cursor_variable'] ?? ''));
+        if ($connectionPath === '' || $variable === '') {
+            return $row;
+        }
+        $maxPages = max(1, min(50, (int) ($config['max_pages'] ?? 10)));
+        $segments = explode('.', $connectionPath);
+        $seenCursors = [];
+
+        for ($page = 2; $page <= $maxPages; $page++) {
+            $connection = self::extractByPath($row, $connectionPath);
+            $pageInfo = is_array($connection) ? ($connection['pageInfo'] ?? null) : null;
+            if (!is_array($pageInfo) || empty($pageInfo['hasNextPage'])) {
+                break;
+            }
+            $cursor = (string) ($pageInfo['endCursor'] ?? '');
+            if ($cursor === '' || isset($seenCursors[$cursor])) {
+                break; // hasNextPage bleibt wahr -> Aufrufer bricht ab statt mit unvollstaendigen Daten zu arbeiten
+            }
+            $seenCursors[$cursor] = true;
+
+            $pageParams = array_merge($params, [$variable => $cursor]);
+            $response = $this->executeRequest($operation, $pageParams, $this->buildReadBody($operation, $pageParams));
+            if (!$response->isSuccess()) {
+                throw new \RuntimeException("Lesen von \"{$objectKey}\" (Seite {$page} der Liste) fehlgeschlagen: HTTP {$response->statusCode} - {$response->body}");
+            }
+            $decoded = json_decode($response->body, true);
+            $next = is_array($decoded) && $operation->responseRecordsPath !== null
+                ? self::extractByPath($decoded, $operation->responseRecordsPath)
+                : $decoded;
+            $nextConnection = is_array($next) ? self::extractByPath($next, $connectionPath) : null;
+            if (!is_array($nextConnection)) {
+                throw new \RuntimeException("Lesen von \"{$objectKey}\" (Seite {$page} der Liste) lieferte keine Daten.");
+            }
+
+            $merged = $nextConnection;
+            $merged['edges'] = array_merge(
+                is_array($connection['edges'] ?? null) ? $connection['edges'] : [],
+                is_array($nextConnection['edges'] ?? null) ? $nextConnection['edges'] : []
+            );
+            $row = self::setByPath($row, $segments, $merged);
+        }
+
+        return $row;
     }
 
     /**
@@ -773,9 +842,17 @@ final class GenericHttpConnector implements ConnectorInterface
         // Variablen vorhanden sind -- PHP kodiert ein leeres Array sonst
         // als JSON-Array, aber GraphQL-Endpunkte (Shopify) verlangen fuer
         // "variables" strikt ein JSON-Objekt und lehnen "[]" mit HTTP 400 ab.
+        // Schluessel mit fuehrendem "_" in static_params sind Optionen des Connectors (z.B.
+        // "_nested_pages", "_max_pages"), keine GraphQL-Variablen -- nicht mitsenden.
+        $staticVariables = array_filter(
+            $operation->staticParams,
+            static fn ($key) => !str_starts_with((string) $key, '_'),
+            ARRAY_FILTER_USE_KEY
+        );
+
         return json_encode([
             'query' => $operation->bodyTemplate,
-            'variables' => (object) array_merge($operation->staticParams, $params),
+            'variables' => (object) array_merge($staticVariables, $params),
         ], JSON_THROW_ON_ERROR);
     }
 
@@ -1038,8 +1115,38 @@ final class GenericHttpConnector implements ConnectorInterface
      */
     public static function extractByPath(array $data, string $path): mixed
     {
-        $current = $data;
-        foreach (explode('.', $path) as $segment) {
+        return self::extractSegments($data, explode('.', $path));
+    }
+
+    /**
+     * Pfad-Auswertung fuer extractByPath(). Zusaetzlich zu Schluesseln gibt es das Segment "*":
+     * es steht fuer ALLE Elemente einer Liste, der Rest des Pfads wird je Element ausgewertet und
+     * die numerischen Werte werden ADDIERT (z.B. "node.taxLines.*.priceSet.shopMoney.amount" =
+     * Summe aller Steuerzeilen einer Bestellposition). Ohne einen einzigen numerischen Wert null.
+     * Pfade ohne "*" verhalten sich wie bisher.
+     *
+     * @param list<string> $segments
+     */
+    private static function extractSegments(mixed $current, array $segments): mixed
+    {
+        foreach ($segments as $index => $segment) {
+            if ($segment === '*') {
+                if (!is_array($current)) {
+                    return null;
+                }
+                $rest = array_slice($segments, $index + 1);
+                $sum = 0.0;
+                $found = false;
+                foreach ($current as $element) {
+                    $value = self::extractSegments($element, $rest);
+                    if (is_numeric($value)) {
+                        $sum += (float) $value;
+                        $found = true;
+                    }
+                }
+
+                return $found ? round($sum, 6) : null;
+            }
             if (!is_array($current) || !array_key_exists($segment, $current)) {
                 return null;
             }
@@ -1047,6 +1154,31 @@ final class GenericHttpConnector implements ConnectorInterface
         }
 
         return $current;
+    }
+
+    /**
+     * Setzt einen Wert an einem Punkt-Pfad (legt fehlende Ebenen an). Gegenstueck zu extractByPath()
+     * fuer das Zusammenfuehren nachgeladener Seiten.
+     *
+     * @param array<string, mixed> $data
+     * @param list<string> $segments
+     * @return array<string, mixed>
+     */
+    private static function setByPath(array $data, array $segments, mixed $value): array
+    {
+        $key = array_shift($segments);
+        if ($key === null) {
+            return $data;
+        }
+        if ($segments === []) {
+            $data[$key] = $value;
+
+            return $data;
+        }
+        $child = isset($data[$key]) && is_array($data[$key]) ? $data[$key] : [];
+        $data[$key] = self::setByPath($child, $segments, $value);
+
+        return $data;
     }
 
     /**
