@@ -361,7 +361,9 @@ final class InvoiceService
                 (string) ($lineItem['line_current_quantity'] ?? 'n/a'),
                 (string) ($lineItem['line_price'] ?? '?'),
                 $discount,
-                isset($lineItem['line_tax_total']) ? (string) $lineItem['line_tax_total'] : (string) ($lineItem['line_tax_amount'] ?? '?')
+                isset($lineItem['line_tax_total'])
+                    ? (string) $lineItem['line_tax_total'] . ' (erste Zeile ' . (string) ($lineItem['line_tax_amount'] ?? '?') . ')'
+                    : (string) ($lineItem['line_tax_amount'] ?? '?')
             );
         }
         $shippingTax = [];

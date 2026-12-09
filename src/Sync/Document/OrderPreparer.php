@@ -101,6 +101,7 @@ final class OrderPreparer
         $lines = [];
         $notes = [];
         $computedTotalTax = 0.0;
+        $taxDerivedLines = 0;
         $matchFieldKey = $comparisonKey !== null ? (self::LINE_ITEM_MATCH_FIELDS[$comparisonKey] ?? null) : null;
 
         foreach ((array) ($orderRow['line_items'] ?? []) as $lineItem) {
@@ -162,6 +163,24 @@ final class OrderPreparer
                 $taxRateFraction = 0.0;
             }
 
+            // Menge VERRINGERT ("Bestellung bearbeiten", Bestellung #12292, Pos. mit Menge 2 -> 1):
+            // die Steuerzeilen der Position sind dann nicht verwertbar -- die erste Zeile ist der
+            // Betrag OHNE Rabatt (0,81), die zweite der richtige (0,72), ihre Summe (1,53) zaehlt
+            // doppelt. Die Positionssumme nach Rabatt stimmt dagegen centgenau mit Shopifys
+            // Gesamtbetrag ueberein. Steuer daher aus Positionssumme und Satz berechnen; die
+            // Steuer-Kontrolle gegen Shopifys Gesamtsteuer faengt eine Abweichung weiterhin ab.
+            // (Bei ERHOEHTER Menge sind die Steuerzeilen dagegen richtig und werden summiert, #12238.)
+            $originalQuantity = (float) ($lineItem['line_quantity'] ?? 0);
+            if ($originalQuantity > 0 && $quantity < $originalQuantity && $taxRateFraction > 0) {
+                $taxAmount = round(
+                    $pricesIncludeTax
+                        ? $lineTotal * $taxRateFraction / (1 + $taxRateFraction)
+                        : $lineTotal * $taxRateFraction,
+                    2
+                );
+                $taxDerivedLines++;
+            }
+
             // Netto -> Brutto (Migration 0063): Shopifys gemeldeten Steuerbetrag
             // (nicht zurueckgerechnet) zur Positionssumme addieren.
             if (!$pricesIncludeTax) {
@@ -204,6 +223,10 @@ final class OrderPreparer
                 // der Originalpreis selbst erst umzurechnen) und nur mit Rabatt-Zuteilungen.
                 'discount_displayable' => $pricesIncludeTax && $hasAllocations,
             ]);
+        }
+
+        if ($taxDerivedLines > 0) {
+            $notes[] = $taxDerivedLines . ' Position(en) mit verringerter Menge (Bestellung bearbeitet): Steuer aus Positionssumme und Steuersatz berechnet.';
         }
 
         foreach ($this->shippingLines($orderRow, $pricesIncludeTax, $computedTotalTax, $notes, $lines) as $shippingLine) {
