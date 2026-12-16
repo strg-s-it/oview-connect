@@ -148,18 +148,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'remov
             }
             // Unmittelbar vorher noch einmal pruefen: nur wenn Shopify es weiterhin bestaetigt
             // (Shops nur in hellocash_binding haben keinen Token -- dort reicht der frische Stand)
+            $noToken = false;
             if (isset($bindingOnly[$shop])) {
                 $kind = 'remove';
             } else {
                 $live = $directory->checkLegacyShop($shop, $http);
                 [$kind] = $classify(true, $live['error'], $live['subscription'], $legacyOnly[$shop]['charge_active'], false);
+                $noToken = str_contains((string) $live['error'], 'kein Shopify-Token');
             }
             if ($kind !== 'remove' && $kind !== 'review') {
                 $skipped[] = $shop . ': jetzt wieder erreichbar mit aktivem Abo bzw. nicht eindeutig – nicht entfernt';
                 continue;
             }
-            // Zweite Sicherheit: noch Spuren in den letzten ACTIVE_DAYS Tagen?
-            try {
+            // Zweite Sicherheit: noch Spuren in den letzten ACTIVE_DAYS Tagen? Ohne Token entfaellt sie:
+            // der Shop kann in der alten Welt nichts mehr tun, Spuren (App geoeffnet, Webhooks) aendern daran nichts.
+            if ($noToken) {
+                $recentActivity = null;
+            } else try {
                 $recentActivity = $latestActivity(LegacyBridge::lastActivity($config, [$shop])[$shop] ?? []);
             } catch (\Throwable $ex) {
                 $skipped[] = $shop . ': letzte Aktivität nicht prüfbar (' . $ex->getMessage() . ') – nicht entfernt';
@@ -264,7 +269,7 @@ foreach ($merchants as $m) {
     if ($kind === 'ok' || $kind === 'unchecked') {
         continue;
     }
-    $candidates[] = $m + ['kind' => $kind, 'badge' => $badge, 'reason' => $text, 'has_store' => true];
+    $candidates[] = $m + ['kind' => $kind, 'badge' => $badge, 'reason' => $text, 'has_store' => true, 'no_token' => str_contains((string) $m['scopes_error'], 'kein Shopify-Token')];
 }
 foreach ($directory->bindingOnlyShops() as $shop) {
     [$kind, $badge, $text] = $classify(false, null, null, null, true);
@@ -272,7 +277,7 @@ foreach ($directory->bindingOnlyShops() as $shop) {
     $candidates[] = [
         'shop' => $shop, 'email' => null, 'plan_label' => '–', 'installed' => null, 'scopes_checked_at' => null,
         'subscription' => null, 'charge_active' => null, 'has_binding' => true, 'has_store' => false,
-        'kind' => $kind, 'badge' => $badge, 'reason' => $text,
+        'kind' => $kind, 'badge' => $badge, 'reason' => $text, 'no_token' => false,
     ];
 }
 
@@ -339,7 +344,7 @@ require dirname(__DIR__) . '/app/_header.php';
                 <tbody>
                     <?php foreach ($candidates as $m): ?>
                         <tr>
-                            <td><?php if (($m['kind'] === 'remove' || $m['kind'] === 'review') && !$m['active']): ?><input type="checkbox" class="form-check-input cl-pick<?php echo $m['kind'] === 'remove' ? ' cl-remove' : ''; ?>" name="shops[]" value="<?php echo $e($m['shop']); ?>" aria-label="<?php echo $e($m['shop']); ?> entfernen"><?php endif; ?></td>
+                            <td><?php if (($m['kind'] === 'remove' || $m['kind'] === 'review') && (!$m['active'] || $m['no_token'])): ?><input type="checkbox" class="form-check-input cl-pick<?php echo $m['kind'] === 'remove' ? ' cl-remove' : ''; ?>" name="shops[]" value="<?php echo $e($m['shop']); ?>" aria-label="<?php echo $e($m['shop']); ?> entfernen"><?php endif; ?></td>
                             <td>
                                 <?php if (preg_match('/^[a-z0-9][a-z0-9\-]*$/i', (string) $m['shop']) === 1): ?>
                                     <a href="https://<?php echo $e($m['shop']); ?>.myshopify.com" target="_blank" rel="noopener noreferrer" title="Shop im neuen Tab öffnen (Weiterleitung auf den Shop = existiert noch)"><?php echo $e($m['shop']); ?> ↗</a>
@@ -359,7 +364,7 @@ require dirname(__DIR__) . '/app/_header.php';
                                     <span class="<?php echo $m['active'] ? 'text-danger fw-bold' : ''; ?>" title="<?php echo $e(implode("\n", array_map(static fn (string $k, string $v): string => $k . ': ' . $v, array_keys($m['activity']), $m['activity']))); ?>">
                                         <?php echo $e(substr($m['latest'][1], 0, 10)); ?>
                                     </span>
-                                    <div class="text-secondary"><?php echo $e($m['latest'][0]); ?><?php echo $m['active'] ? ' – noch aktiv, nicht entfernen' : ''; ?></div>
+                                    <div class="text-secondary"><?php echo $e($m['latest'][0]); ?><?php echo $m['active'] ? ($m['no_token'] ? ' – Spuren vorhanden, aber ohne Token nichts mehr nutzbar (entfernbar)' : ' – noch aktiv, nicht entfernen') : ''; ?></div>
                                 <?php endif; ?>
                             </td>
                             <td class="small">
