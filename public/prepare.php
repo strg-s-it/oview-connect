@@ -93,6 +93,24 @@ if ($valid && ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     }
 }
 
+// Abgelaufener (aber echt signierter) Link: neuen Link per Mail an die hinterlegte Adresse anfordern.
+// Die Adresse kommt nie vom Besucher, angezeigt wird sie nur maskiert.
+$resend = null;
+$maskedAddresses = [];
+if ($expired) {
+    try {
+        if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && ($_POST['action'] ?? '') === 'newlink') {
+            $resend = $service->sendPrepareLink($shop);
+            $maskedAddresses = array_map([MessageService::class, 'maskAddress'], $resend['addresses']);
+        } else {
+            $maskedAddresses = array_map([MessageService::class, 'maskAddress'], $service->prepareLinkAddresses($shop));
+        }
+    } catch (\Throwable $ex) {
+        error_log('[prepare] neuer Link ' . $shop . ': ' . $ex);
+        $resend = ['status' => 'failed', 'addresses' => []];
+    }
+}
+
 $merchant = null;
 $scopesMissing = null;
 $authorizeUrl = '';
@@ -158,7 +176,26 @@ $e = static fn (string $s): string => htmlspecialchars($s, ENT_QUOTES);
         <?php if (!$signatureOk): ?>
             <p>Dieser Link ist ungültig. Bitte verwende den Link aus unserer Mail oder schreib uns an office@oview.at.</p>
         <?php elseif ($expired): ?>
-            <p>Dieser Link ist abgelaufen. Schreib uns bitte an office@oview.at, dann schicken wir dir einen neuen.</p>
+            <h1>Dieser Link ist abgelaufen</h1>
+            <?php if ($resend !== null && $resend['status'] === 'sent'): ?>
+                <div class="ok" style="margin-top:12px"><strong>Neuer Link ist unterwegs.</strong> Wir haben ihn an <strong><?php echo $e(implode(', ', $maskedAddresses)); ?></strong> geschickt. Schau bitte auch im Spam-Ordner nach, falls er nicht gleich ankommt.</div>
+            <?php elseif ($resend !== null && $resend['status'] === 'throttled'): ?>
+                <div class="bad" style="margin-top:12px">Du hast in der letzten Stunde schon mehrere neue Links angefordert. Bitte schau in dein Postfach (auch Spam) an <strong><?php echo $e(implode(', ', $maskedAddresses)); ?></strong> oder versuche es später noch einmal.</div>
+            <?php elseif ($resend !== null): ?>
+                <div class="bad" style="margin-top:12px">Der neue Link konnte gerade nicht verschickt werden. Bitte schreib uns kurz an office@oview.at, dann schicken wir ihn dir.</div>
+            <?php elseif ($maskedAddresses !== []): ?>
+                <p>Kein Problem, du kannst dir direkt einen neuen schicken lassen. Er geht an die bei uns hinterlegte Adresse: <strong><?php echo $e(implode(', ', $maskedAddresses)); ?></strong></p>
+                <form method="post">
+                    <input type="hidden" name="shop" value="<?php echo $e($shop); ?>">
+                    <input type="hidden" name="exp" value="<?php echo (int) $expires; ?>">
+                    <input type="hidden" name="sig" value="<?php echo $e($sig); ?>">
+                    <input type="hidden" name="action" value="newlink">
+                    <button type="submit" class="btn">Neuen Link per E-Mail senden</button>
+                </form>
+                <p class="muted" style="margin-top:12px">Hast du auf diese Adresse keinen Zugriff? Dann schreib uns an office@oview.at, wir helfen dir weiter.</p>
+            <?php else: ?>
+                <p>Zu deinem Shop ist bei uns keine E-Mail-Adresse hinterlegt. Schreib uns bitte an office@oview.at, dann schicken wir dir einen neuen Link.</p>
+            <?php endif; ?>
         <?php else: ?>
             <h1>Umstieg vorbereiten</h1>
             <p>Wir stellen <?php echo $e($brand->shortName); ?> für deinen Shop <strong><?php echo $e($shop); ?></strong> auf eine neue, schnellere Technik um. Dafür brauchen wir zwei Dinge von dir – das dauert etwa fünf Minuten. Bis zur Umstellung läuft alles wie gewohnt weiter.</p>

@@ -294,6 +294,121 @@ final class MessageService
         return $base . '/prepare.php?shop=' . rawurlencode($shop) . '&exp=' . $expires . '&sig=' . $this->prepareSignature($shop, $expires);
     }
 
+    /** Hoechstens so viele neue Umstieg-Links je Shop und Stunde (Selbstbedienung auf prepare.php). */
+    public const PREPARE_RESEND_PER_HOUR = 3;
+
+    /**
+     * Abgelaufener Umstieg-Link: neuen Link an die hinterlegte Adresse des Shops schicken (Selbstbedienung,
+     * public/prepare.php). Der Link geht NIE an eine vom Besucher genannte Adresse, nur an die Adressen
+     * aus dem MerchantDirectory (wie bei den Umstieg-Mails). Bremse ueber connect_activity_log.
+     *
+     * @return array{status: string, addresses: list<string>} status: sent | throttled | no_address | failed
+     *         addresses = Empfaenger (unmaskiert, Anzeige nur ueber maskAddress())
+     */
+    public function sendPrepareLink(string $shop): array
+    {
+        $merchant = $this->findMerchant($shop);
+        $addresses = $merchant !== null ? self::linkAddresses($merchant) : [];
+        if ($merchant === null || $addresses === []) {
+            return ['status' => 'no_address', 'addresses' => []];
+        }
+
+        try {
+            $stmt = $this->pdo->prepare(
+                "SELECT COUNT(*) FROM connect_activity_log WHERE shop = :shop AND operation = 'prepare_link_resend' AND created_at > NOW() - INTERVAL 1 HOUR"
+            );
+            $stmt->execute(['shop' => $shop]);
+            if ((int) $stmt->fetchColumn() >= self::PREPARE_RESEND_PER_HOUR) {
+                return ['status' => 'throttled', 'addresses' => $addresses];
+            }
+        } catch (\PDOException) {
+            return ['status' => 'failed', 'addresses' => $addresses]; // ohne Bremse nicht versenden
+        }
+
+        $brandName = Branding::load($this->pdo, $this->config)->shortName;
+        $message = [
+            'kind' => 'service',
+            'subject' => "Dein neuer Link für den Umstieg auf {$brandName} Connect",
+            'body' => "Hallo {firma},\n\n"
+                . "du hast einen neuen Link für die Vorbereitung deines Umstiegs angefordert. Er ist " . self::PREPARE_LINK_DAYS . " Tage gültig:\n\n"
+                . "{vorbereitung_link}\n\n"
+                . "Falls du den Link nicht angefordert hast, kannst du diese Mail ignorieren.\n"
+                . "Bei Fragen antworte einfach auf diese Mail.",
+        ];
+        [$subject, $text, $html] = $this->render($message, $merchant);
+        $error = $this->sendMail(implode(', ', $addresses), $subject, $text, $html);
+        // Auch ein Fehlversuch zaehlt zur Bremse (Mailserver nicht mit Wiederholungen fluten)
+        ActivityLog::log(
+            $this->pdo,
+            $shop,
+            null,
+            null,
+            'prepare_link_resend',
+            $error === null,
+            $error === null
+                ? 'Neuer Umstieg-Link auf Anforderung des Merchants an ' . implode(', ', $addresses) . ' gesendet.'
+                : 'Neuer Umstieg-Link an ' . implode(', ', $addresses) . ' fehlgeschlagen: ' . $error
+        );
+
+        return ['status' => $error === null ? 'sent' : 'failed', 'addresses' => $addresses];
+    }
+
+    /**
+     * Adressen, an die der Umstieg-Link ginge (bekannte Adresse plus Shop-/Kontakt-Mail laut Shopify).
+     *
+     * @return list<string>
+     */
+    public function prepareLinkAddresses(string $shop): array
+    {
+        $merchant = $this->findMerchant($shop);
+
+        return $merchant !== null ? self::linkAddresses($merchant) : [];
+    }
+
+    /**
+     * @param array<string, mixed> $merchant
+     * @return list<string>
+     */
+    private static function linkAddresses(array $merchant): array
+    {
+        return array_values(array_filter(
+            MerchantDirectory::addresses($merchant, true),
+            static fn (string $a): bool => filter_var($a, FILTER_VALIDATE_EMAIL) !== false
+        ));
+    }
+
+    /** @return array<string, mixed>|null null = Shop unbekannt oder Verzeichnis nicht lesbar */
+    private function findMerchant(string $shop): ?array
+    {
+        try {
+            foreach ((new MerchantDirectory($this->pdo, $this->config))->all() as $m) {
+                if ($m['shop'] === $shop) {
+                    return $m;
+                }
+            }
+        } catch (\Throwable) {
+            // wie "unbekannt"
+        }
+
+        return null;
+    }
+
+    /** "max@beispiel.at" -> "m***@b***.at" (fuer die Anzeige ohne Anmeldung). */
+    public static function maskAddress(string $address): string
+    {
+        $at = strrpos($address, '@');
+        if ($at === false || $at === 0) {
+            return '***';
+        }
+        $local = substr($address, 0, $at);
+        $domain = substr($address, $at + 1);
+        $dot = strrpos($domain, '.');
+        $name = $dot === false ? $domain : substr($domain, 0, $dot);
+        $tld = $dot === false ? '' : substr($domain, $dot);
+
+        return mb_substr($local, 0, 1) . '***@' . mb_substr($name, 0, 1) . '***' . $tld;
+    }
+
     public function prepareSignature(string $shop, int $expires): string
     {
         return substr(hash_hmac('sha256', 'prepare|' . $shop . '|' . $expires, $this->config->require('CONNECT_ENCRYPTION_KEY')), 0, 40);
