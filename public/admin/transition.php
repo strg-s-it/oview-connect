@@ -300,7 +300,11 @@ require dirname(__DIR__) . '/app/_header.php';
                     <?php $last = $lastMessages[$m['shop']] ?? null; ?>
                     <tr>
                         <td>
-                            <?php echo $e($m['shop']); ?>
+                            <?php if (preg_match('/^[a-z0-9][a-z0-9\-]*$/i', (string) $m['shop']) === 1): ?>
+                                <a href="https://<?php echo $e($m['shop']); ?>.myshopify.com" target="_blank" rel="noopener noreferrer" title="Shop im neuen Tab öffnen"><?php echo $e($m['shop']); ?> ↗</a>
+                            <?php else: ?>
+                                <?php echo $e($m['shop']); ?>
+                            <?php endif; ?>
                             <div class="small text-secondary"><?php echo $e($m['company'] ?? $m['name'] ?? ''); ?><?php echo $m['email'] !== null ? ' · ' . $e($m['email']) : ' · <span class="text-danger">keine Mail-Adresse</span>'; ?></div>
                         </td>
                         <td class="small"><?php echo $m['world'] === 'legacy' ? 'alte Welt' : 'in Connect, nicht umgestellt'; ?></td>
