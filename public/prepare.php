@@ -115,10 +115,35 @@ $merchant = null;
 $scopesMissing = null;
 $authorizeUrl = '';
 if ($valid) {
-    try {
-        foreach ((new MerchantDirectory($pdo, $config))->all() as $m) {
+    $findMerchant = static function (MerchantDirectory $directory) use ($shop): ?array {
+        foreach ($directory->all() as $m) {
             if ($m['shop'] === $shop) {
-                $merchant = $m;
+                return $m;
+            }
+        }
+
+        return null;
+    };
+    try {
+        $directory = new MerchantDirectory($pdo, $config);
+        $merchant = $findMerchant($directory);
+
+        // Live-Pruefung: die gespeicherten Scopes sind nach dem Bestaetigen in Shopify oft noch alt
+        // (alte Welt aktualisiert sie erst beim naechsten Oeffnen der App). Nur wenn Schritt 1 noch
+        // offen/unbekannt ist und die letzte Pruefung laenger als 60 Sekunden her ist.
+        if ($merchant !== null && $merchant['scopes_missing'] !== []) {
+            $checkedAt = $merchant['scopes_checked_at'] !== null ? strtotime((string) $merchant['scopes_checked_at']) : false;
+            if ($checkedAt === false || $checkedAt < time() - 60) {
+                try {
+                    if ($merchant['world'] === 'legacy') {
+                        $directory->checkLegacyScopes($shop, new HttpClient()); // Token aus oview_stores, nur lesend
+                    } else {
+                        (new ScopeCheck($pdo, $crypto, $config))->check($shop);
+                    }
+                    $merchant = $findMerchant($directory) ?? $merchant; // Stand neu berechnen
+                } catch (\Throwable $ex) {
+                    error_log('[prepare] Live-Pruefung ' . $shop . ': ' . $ex); // Anzeige bleibt beim gespeicherten Stand
+                }
             }
         }
     } catch (\Throwable) {
