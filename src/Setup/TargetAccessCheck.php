@@ -34,7 +34,9 @@ final class TargetAccessCheck
     public const MAX_ATTEMPTS_PER_HOUR = 10;
 
     /** Lese-Aufruf der alten Welt (helloCash API v1), um zu pruefen, ob sie mit dem Token weiterlaeuft */
-    private const LEGACY_V1_PROBE_URL = 'https://api.hellocash.business/api/v1/articles?limit=1&offset=0';
+    // offset=1: helloCash lehnt offset=0 seit kurzem mit HTTP 422 ab ("offset must be at least 1"),
+    // obwohl der Token gueltig ist (Fall zamt-berlin, 2026-12)
+    private const LEGACY_V1_PROBE_URL = 'https://api.hellocash.business/api/v1/articles?limit=1&offset=1';
 
     public function __construct(
         private readonly PDO $pdo,
