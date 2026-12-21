@@ -36,8 +36,12 @@ use PDO;
  */
 final class TokenRefresher
 {
-    /** Sicherheitspuffer, damit ein Token nicht mitten in einem laufenden Aufruf ablaeuft */
-    private const EXPIRY_BUFFER_SECONDS = 60;
+    /**
+     * Sicherheitspuffer, damit ein Token nicht mitten in einem laufenden Lauf ablaeuft: erneuert wird, sobald weniger
+     * als 10 Min. Restlaufzeit bleiben (Access-Token gilt 1 Std.). Mit nur 60 Sek. bekaeme ein Lauf, der kurz davor
+     * startet und laenger dauert (Bestellimport, Lagerabgleich, Rechnungen), mittendrin ein 401.
+     */
+    private const EXPIRY_BUFFER_SECONDS = 600;
 
     /** @var array<int, string> je Connection: Token-Zustand beim letzten ensureFresh() in diesem Prozess (fuer das Lauf-Log) */
     private static array $lastNotes = [];
