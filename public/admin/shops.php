@@ -246,6 +246,49 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'set_l
     }
 }
 
+// -----------------------------------------------------------------------
+// POST: Shopify-Token dieses Shops gegen ein ablaufendes Tokenpaar tauschen (Pflicht ab 1.1.2027,
+// Connect\Shopify\TokenExchanger). UNUMKEHRBAR: der alte Token ist sofort ungueltig. Bei Shops der
+// alten Welt (live_in_connect = 0) nur mit Bestaetigung "alte Welt umgestellt" (legacy_ack).
+// -----------------------------------------------------------------------
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'exchange_token') {
+    $exShop = strtolower(trim((string) ($_POST['shop'] ?? '')));
+    try {
+        $exStmt = $pdo->prepare(
+            "SELECT c.id, COALESCE(s.live_in_connect, 0) AS live
+             FROM connect_connections c
+             JOIN connect_connector_types t ON t.id = c.connector_type_id AND t.type_key = 'shopify'
+             LEFT JOIN connect_shops s ON s.shop = c.shop
+             WHERE c.shop = :shop ORDER BY c.id ASC LIMIT 1"
+        );
+        $exStmt->execute(['shop' => $exShop]);
+        $exRow = $exStmt->fetch();
+        if ($exRow === false) {
+            throw new \RuntimeException('Keine Shopify-Connection für diesen Shop.');
+        }
+        if ((int) $exRow['live'] !== 1 && ($_POST['legacy_ack'] ?? '') !== '1') {
+            throw new \RuntimeException('Shop läuft noch in der alten Welt: erst bestätigen, dass die alte Welt umgestellt ist (Häkchen oben).');
+        }
+        $exCrypto = new Crypto($config->require('CONNECT_ENCRYPTION_KEY'));
+        $exResult = \Connect\Shopify\TokenExchanger::fromConfig($config)->exchange($pdo, $exCrypto, (int) $exRow['id']);
+        if ($exResult === \Connect\Shopify\TokenExchanger::RESULT_ALREADY) {
+            $bridgeMessage = "Shop \"{$exShop}\" hatte schon ein ablaufendes Token.";
+            $bridgeMessageType = 'info';
+        } else {
+            $exFactory = new ConnectorFactory($pdo, $exCrypto, new HttpClient(), TokenRefresher::fromConfig($config));
+            $exTest = $exFactory->forConnection((int) $exRow['id'])->testConnection();
+            $pdo->prepare('UPDATE connect_connections SET status = :status, last_test_at = CURRENT_TIMESTAMP, last_test_result = :result WHERE id = :id')
+                ->execute(['status' => $exTest->success ? 'active' : 'error', 'result' => $exTest->message, 'id' => $exRow['id']]);
+            $bridgeMessage = $exTest->success
+                ? "Shop \"{$exShop}\": Token getauscht, Verbindungstest ok."
+                : "Shop \"{$exShop}\": Token getauscht, aber der Verbindungstest schlug fehl: " . $exTest->message;
+            $bridgeMessageType = $exTest->success ? 'success' : 'danger';
+        }
+    } catch (\Throwable $e) {
+        $bridgeMessage = "Token-Tausch für \"{$exShop}\" fehlgeschlagen: " . $e->getMessage();
+        $bridgeMessageType = 'danger';
+    }
+}
 $shops = $pdo->query(
     'SELECT s.shop, s.display_name, s.first_seen_at, s.last_seen_at, s.target_connection_id,
             ' . ($hasLiveColumn ? 's.live_in_connect, s.live_changed_at' : '0 AS live_in_connect, NULL AS live_changed_at') . ',
@@ -254,6 +297,54 @@ $shops = $pdo->query(
      ORDER BY s.last_seen_at DESC'
 )->fetchAll();
 
+// Token-Stand der Shopify-Connection je Shop: unbefristet (alt), ablaufend (Connect haelt das Paar),
+// Fehler beim Erneuern (config.token_refresh). Zugangsdaten werden nur gelesen, nie angezeigt.
+$tokenByShop = [];
+try {
+    $tokenCrypto = new Crypto($config->require('CONNECT_ENCRYPTION_KEY'));
+    foreach ($pdo->query(
+        "SELECT c.shop, c.credentials, c.config FROM connect_connections c
+         JOIN connect_connector_types t ON t.id = c.connector_type_id AND t.type_key = 'shopify' ORDER BY c.id DESC"
+    )->fetchAll() as $tokenRow) {
+        $tokenShop = (string) $tokenRow['shop'];
+        $info = ['state' => 'none', 'expires_at' => null, 'refresh_expires_at' => null, 'exchanged_at' => null, 'error' => null];
+        try {
+            $tokenCreds = $tokenCrypto->decryptArray((string) $tokenRow['credentials']);
+            if (!empty($tokenCreds['refresh_token'])) {
+                $info['state'] = 'expiring';
+                $info['expires_at'] = $tokenCreds['expires_at'] ?? null;
+                $info['refresh_expires_at'] = $tokenCreds['refresh_token_expires_at'] ?? null;
+            } elseif (!empty($tokenCreds['header_value'])) {
+                $info['state'] = 'permanent';
+            }
+            $tokenCfg = json_decode((string) ($tokenRow['config'] ?? ''), true);
+            if (is_array($tokenCfg)) {
+                $info['exchanged_at'] = $tokenCfg['token_exchanged_at'] ?? null;
+                $info['error'] = isset($tokenCfg['token_refresh']['error']) ? (string) $tokenCfg['token_refresh']['error'] : null;
+            }
+        } catch (\Throwable) {
+            $info['state'] = 'unreadable';
+        }
+        $tokenByShop[$tokenShop] = $info; // aelteste Connection je Shop gewinnt (ORDER BY id DESC, letzte Zuweisung)
+    }
+} catch (\Throwable) {
+    $tokenByShop = [];
+}
+$tokenCounts = ['expiring' => 0, 'permanent' => 0, 'error' => 0];
+foreach ($shops as $tokenShopRow) {
+    $ti = $tokenByShop[$tokenShopRow['shop']] ?? null;
+    if ($ti === null) {
+        continue;
+    }
+    if ($ti['state'] === 'permanent') {
+        $tokenCounts['permanent']++;
+    } elseif ($ti['state'] === 'expiring') {
+        $tokenCounts['expiring']++;
+        if ($ti['error'] !== null) {
+            $tokenCounts['error']++;
+        }
+    }
+}
 // Abo je Shop (Migration 0079): plan = Name-Schluessel, plan_status = none -> Shopify meldet kein
 // aktives Abo, NULL = noch nie abgefragt. Fehlt die Migration, bleibt die Spalte leer.
 $plansByShop = [];
@@ -369,6 +460,14 @@ require dirname(__DIR__) . '/app/_header.php';
                 <div class="d-flex flex-wrap align-items-center gap-2 ms-auto">
                     <span class="badge bg-secondary-lt"><?php echo count($shops); ?> Shops</span>
                     <span class="badge bg-green-lt"><?php echo $liveShopCount; ?> in Connect</span>
+                    <span class="badge <?php echo $tokenCounts['permanent'] === 0 ? 'bg-green-lt' : 'bg-yellow-lt'; ?>" title="Shopify verlangt ablaufende Tokens (Pflicht ab 1.1.2027)"><?php echo $tokenCounts['expiring']; ?> Token ablaufend · <?php echo $tokenCounts['permanent']; ?> unbefristet</span>
+                    <?php if ($tokenCounts['error'] > 0): ?>
+                        <span class="badge bg-red-lt"><?php echo $tokenCounts['error']; ?> Token-Fehler</span>
+                    <?php endif; ?>
+                    <label class="form-check form-check-inline m-0 small" title="Erst ankreuzen, wenn die alte Welt (inc/connect_token.php) hochgeladen ist: sonst steht sie nach dem Tausch ohne gültigen Token da">
+                        <input type="checkbox" id="legacy-ready" class="form-check-input">
+                        <span class="form-check-label">alte Welt umgestellt</span>
+                    </label>
                     <?php if ($problemShops !== []): ?>
                         <span class="badge bg-red-lt"><?php echo count($problemShops); ?> mit Verbindungsproblem</span>
                     <?php endif; ?>
@@ -389,6 +488,7 @@ require dirname(__DIR__) . '/app/_header.php';
                                 <th>Shop</th>
                                 <th>Zuständig</th>
                                 <th>Verbindung</th>
+                                <th>Token</th>
                                 <th>Ziel-System</th>
                                 <th></th>
                             </tr>
@@ -528,6 +628,39 @@ require dirname(__DIR__) . '/app/_header.php';
                                                     <button type="submit" class="btn btn-link btn-sm p-0 text-secondary" title="Hinweise für diesen Shop löschen">zurücksetzen</button>
                                                 </form>
                                             </div>
+                                        <?php endif; ?>
+                                    </td>
+                                    <td>
+                                        <?php
+                                        $ti = $tokenByShop[(string) $row['shop']] ?? null;
+                                        $fmtTime = static fn ($v): string => $v !== null && $v !== '' ? date('d.m.Y H:i', (int) strtotime((string) $v)) : '–';
+                                        ?>
+                                        <?php if ($ti === null || $ti['state'] === 'none'): ?>
+                                            <span class="badge bg-secondary-lt">keine Shopify-Connection</span>
+                                        <?php elseif ($ti['state'] === 'unreadable'): ?>
+                                            <span class="badge bg-red-lt" title="Zugangsdaten nicht entschlüsselbar">nicht lesbar</span>
+                                        <?php elseif ($ti['state'] === 'permanent'): ?>
+                                            <span class="badge bg-yellow-lt" title="Unbefristeter Offline-Token: muss gegen ein ablaufendes Token getauscht werden (Pflicht ab 1.1.2027)">unbefristet</span>
+                                            <?php
+                                            $exConfirm = 'Shopify-Token von "' . $row['shop'] . '" JETZT tauschen? Das ist unumkehrbar: der alte Token wird sofort ungültig.'
+                                                . ($isLive ? '' : ' Der Shop läuft in der ALTEN Welt, die danach ihren Token von Connect holt (inc/connect_token.php muss dort hochgeladen sein).');
+                                            ?>
+                                            <form method="post" class="m-0 mt-1" onsubmit="<?php echo $isLive ? '' : 'if (!document.getElementById(\'legacy-ready\').checked) { alert(\'Erst oben „alte Welt umgestellt“ ankreuzen.\'); return false; } this.legacy_ack.value = \'1\'; '; ?>return confirm(<?php echo htmlspecialchars(json_encode($exConfirm, JSON_UNESCAPED_UNICODE), ENT_QUOTES); ?>);">
+                                                <input type="hidden" name="action" value="exchange_token">
+                                                <input type="hidden" name="shop" value="<?php echo htmlspecialchars((string) $row['shop']); ?>">
+                                                <input type="hidden" name="legacy_ack" value="">
+                                                <button type="submit" class="btn btn-sm py-0 btn-outline-primary">Jetzt tauschen</button>
+                                            </form>
+                                        <?php else: ?>
+                                            <span class="badge <?php echo $ti['error'] !== null ? 'bg-red-lt' : 'bg-green-lt'; ?>"><?php echo $ti['error'] !== null ? 'Erneuern fehlgeschlagen' : 'ablaufend'; ?></span>
+                                            <div class="small text-secondary text-nowrap" title="Access-Token läuft ca. stündlich ab und wird bei Bedarf erneuert">Access bis <?php echo htmlspecialchars($fmtTime($ti['expires_at'])); ?></div>
+                                            <div class="small text-secondary text-nowrap" title="Jede Erneuerung verlängert den Refresh-Token um 90 Tage">Refresh bis <?php echo htmlspecialchars($fmtTime($ti['refresh_expires_at'])); ?></div>
+                                            <?php if ($ti['exchanged_at'] !== null): ?>
+                                                <div class="small text-secondary">getauscht <?php echo htmlspecialchars($fmtTime($ti['exchanged_at'])); ?></div>
+                                            <?php endif; ?>
+                                            <?php if ($ti['error'] !== null): ?>
+                                                <div class="small text-danger" style="max-width:230px" title="<?php echo htmlspecialchars($ti['error']); ?>"><?php echo htmlspecialchars(mb_strimwidth($ti['error'], 0, 80, '…')); ?></div>
+                                            <?php endif; ?>
                                         <?php endif; ?>
                                     </td>
                                     <td style="min-width:200px">
