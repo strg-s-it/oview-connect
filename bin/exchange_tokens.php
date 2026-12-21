@@ -104,8 +104,13 @@ $stmt->execute($params);
 $rows = $stmt->fetchAll();
 
 if ($rows === []) {
-    echo 'Keine Shopify-Connection gefunden.' . ($adoptLegacy ? '' : ' Shops, die nur in der alten Welt stehen, mit --adopt-legacy aufnehmen.') . PHP_EOL;
-    exit($adoptLegacy && !$execute ? 0 : 1);
+    if ($adoptLegacy && !$execute) {
+        echo 'Trockenlauf: Es wurde nichts angelegt, deshalb gibt es noch keine Connection zum Tauschen.' . PHP_EOL
+            . 'Mit --execute (und --legacy-ready) wird der Shop aufgenommen und getauscht.' . PHP_EOL;
+        exit(0);
+    }
+    echo 'Keine Shopify-Connection gefunden.' . ($adoptLegacy ? ' In der alten Welt wurde dazu auch kein Token gefunden.' : ' Shops, die nur in der alten Welt stehen, mit --adopt-legacy aufnehmen.') . PHP_EOL;
+    exit(1);
 }
 
 printf("%-34s %-6s %-12s %s\n", 'Shop', 'Live', 'Token', 'Aktion');
