@@ -79,13 +79,15 @@ final class TokenRefresher
      * sofort in der DB. Bei Credentials ohne refresh_token/expires_at
      * (z.B. MGM, oder Shopify-Connections vor der Umstellung) passiert
      * nichts -- kein Fehler, einfach unveraendert zurueckgeben.
+     * $minValiditySeconds: so lange muss das Token mindestens noch gueltig sein, sonst wird erneuert
+     * (get_token.php fuer die alte Welt verlangt mehr als den Standardpuffer, weil deren Jobs Minuten laufen).
      *
      * @param array<string, mixed> $credentials
      * @return array<string, mixed>
      */
-    public function ensureFresh(PDO $pdo, Crypto $crypto, int $connectionId, array $credentials): array
+    public function ensureFresh(PDO $pdo, Crypto $crypto, int $connectionId, array $credentials, int $minValiditySeconds = self::EXPIRY_BUFFER_SECONDS): array
     {
-        if (!self::needsRefresh($credentials)) {
+        if (!self::needsRefresh($credentials, $minValiditySeconds)) {
             return $credentials;
         }
 
@@ -103,7 +105,7 @@ final class TokenRefresher
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
             $current = $row !== false ? $crypto->decryptArray((string) $row['credentials']) : $credentials;
 
-            if (!self::needsRefresh($current)) {
+            if (!self::needsRefresh($current, $minValiditySeconds)) {
                 if ($ownTransaction) {
                     $pdo->commit();
                 }
@@ -150,14 +152,14 @@ final class TokenRefresher
      *
      * @param array<string, mixed> $credentials
      */
-    public static function needsRefresh(array $credentials): bool
+    public static function needsRefresh(array $credentials, int $minValiditySeconds = self::EXPIRY_BUFFER_SECONDS): bool
     {
         if (!isset($credentials['refresh_token'], $credentials['expires_at'])) {
             return false;
         }
         $expiresAt = strtotime((string) $credentials['expires_at']);
 
-        return $expiresAt === false || $expiresAt <= time() + self::EXPIRY_BUFFER_SECONDS;
+        return $expiresAt === false || $expiresAt <= time() + $minValiditySeconds;
     }
 
     /**

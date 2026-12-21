@@ -8,6 +8,7 @@ use Connect\Config;
 use Connect\Connector\ConnectorFactory;
 use Connect\Http\HttpClient;
 use Connect\Security\Crypto;
+use Connect\Shopify\TokenExchanger;
 use Connect\Shopify\TokenRefresher;
 use PDO;
 
@@ -29,14 +30,23 @@ final class ShopProvisioner
     }
 
     /**
+     * @param array<string, mixed>|null $tokenPair frisches ablaufendes Tokenpaar (access_token, refresh_token,
+     *        expires_in, refresh_token_expires_in) aus einer Neuinstallation, hat Vorrang vor allem anderen.
+     *        Ohne Paar: hat die Connection schon ein ablaufendes Paar (Connect ist Token-Besitzer, siehe
+     *        TokenExchanger), bleibt es unangetastet: der Token in oview_stores ist dann ein toter Rest und
+     *        darf das gueltige Paar NICHT ueberschreiben. Sonst wie bisher der Token der alten Welt.
      * @return array{shop: string, connection_id: int, message: string}
      * @throws \RuntimeException wenn kein Token gefunden oder Shopify-Typ fehlt
      */
-    public function provisionFromLegacy(string $shopInput): array
+    public function provisionFromLegacy(string $shopInput, ?array $tokenPair = null): array
     {
         $legacyData = LegacyBridge::findShopifyAccessToken($this->config, $shopInput);
         if ($legacyData === null) {
-            throw new \RuntimeException("Kein Shopify-Access-Token in der alten Welt für \"{$shopInput}\" gefunden (App dort installiert?).");
+            if ($tokenPair === null) {
+                throw new \RuntimeException("Kein Shopify-Access-Token in der alten Welt für \"{$shopInput}\" gefunden (App dort installiert?).");
+            }
+            $bare = preg_replace('/\.myshopify\.com$/', '', strtolower(trim($shopInput))) ?? '';
+            $legacyData = ['store_url' => $bare . '.myshopify.com', 'access_token' => '', 'scopes' => ''];
         }
         $shop = substr($legacyData['store_url'], 0, strpos($legacyData['store_url'], '.') ?: strlen($legacyData['store_url']));
 
@@ -46,21 +56,43 @@ final class ShopProvisioner
         }
 
         $crypto = new Crypto($this->config->require('CONNECT_ENCRYPTION_KEY'));
-        $credentials = $crypto->encryptArray([
+
+        // Vorhandene Shopify-Connection aktualisieren statt eine zweite anzulegen
+        $existingStmt = $this->pdo->prepare('SELECT id, credentials FROM connect_connections WHERE shop = :shop AND connector_type_id = :type_id');
+        $existingStmt->execute(['shop' => $shop, 'type_id' => $shopifyTypeId]);
+        $existing = $existingStmt->fetch();
+
+        $existingCredentials = null;
+        if ($existing !== false) {
+            try {
+                $existingCredentials = $crypto->decryptArray((string) $existing['credentials']);
+            } catch (\Throwable) {
+                $existingCredentials = null;
+            }
+        }
+
+        $base = [
             'header_name' => 'X-Shopify-Access-Token',
             'header_value' => $legacyData['access_token'],
             'base_url' => 'https://' . $legacyData['store_url'],
-        ]);
+        ];
+        if ($tokenPair !== null) {
+            $plainCredentials = TokenExchanger::credentialsFromPair($tokenPair, $base);
+        } elseif ($existingCredentials !== null && !empty($existingCredentials['refresh_token'])) {
+            $plainCredentials = null; // Connect haelt das gueltige Paar: nicht ueberschreiben
+        } else {
+            if ($legacyData['access_token'] === '') {
+                throw new \RuntimeException("Kein Shopify-Access-Token in der alten Welt für \"{$shopInput}\" gefunden (App dort installiert?).");
+            }
+            $plainCredentials = $base;
+        }
 
-        // Vorhandene Shopify-Connection aktualisieren statt eine zweite anzulegen
-        $existingStmt = $this->pdo->prepare('SELECT id FROM connect_connections WHERE shop = :shop AND connector_type_id = :type_id');
-        $existingStmt->execute(['shop' => $shop, 'type_id' => $shopifyTypeId]);
-        $existingId = $existingStmt->fetchColumn();
-
-        if ($existingId !== false) {
-            $this->pdo->prepare('UPDATE connect_connections SET credentials = :credentials, status = :status, updated_at = CURRENT_TIMESTAMP WHERE id = :id')
-                ->execute(['credentials' => $credentials, 'status' => 'pending', 'id' => $existingId]);
-            $connectionId = (int) $existingId;
+        if ($existing !== false) {
+            if ($plainCredentials !== null) {
+                $this->pdo->prepare('UPDATE connect_connections SET credentials = :credentials, status = :status, updated_at = CURRENT_TIMESTAMP WHERE id = :id')
+                    ->execute(['credentials' => $crypto->encryptArray($plainCredentials), 'status' => 'pending', 'id' => $existing['id']]);
+            }
+            $connectionId = (int) $existing['id'];
         } else {
             $this->pdo->prepare(
                 'INSERT INTO connect_connections (shop, connector_type_id, label, credentials, config, status, created_at)
@@ -69,7 +101,7 @@ final class ShopProvisioner
                 'shop' => $shop,
                 'type_id' => $shopifyTypeId,
                 'label' => 'Shopify (aus alter Welt übernommen)',
-                'credentials' => $credentials,
+                'credentials' => $crypto->encryptArray((array) $plainCredentials),
                 'config' => json_encode([]),
                 'status' => 'pending',
             ]);
@@ -145,5 +177,51 @@ final class ShopProvisioner
             'connection_id' => $connectionId,
             'message' => "Token für \"{$shop}\" übernommen und getestet. Vorhandene Scopes: " . ($legacyData['scopes'] ?: '(keine hinterlegt)') . '.',
         ];
+    }
+
+    /**
+     * Neuinstallation: frisches ablaufendes Tokenpaar der alten Welt (generate_token.php) sicher in Connect
+     * ablegen, auch wenn der Shop hier noch unbekannt ist. Legt NUR die Connection an bzw. aktualisiert sie,
+     * bewusst KEINEN connect_shops-Eintrag: dessen Fehlen steuert in der alten Welt, ob ein Neuinstallations-Shop
+     * direkt nach Connect darf (provision_shop.php). Ein spaeteres provisionFromLegacy() findet die Connection
+     * samt Paar und behaelt es.
+     *
+     * @param array<string, mixed> $tokenPair access_token, refresh_token, expires_in, refresh_token_expires_in
+     */
+    public function storeTokenPair(string $shop, array $tokenPair): int
+    {
+        $shopifyTypeId = $this->pdo->query("SELECT id FROM connect_connector_types WHERE type_key = 'shopify'")->fetchColumn();
+        if ($shopifyTypeId === false) {
+            throw new \RuntimeException('Connector Type "shopify" fehlt in Connect (Migrationen ausgeführt?).');
+        }
+        $crypto = new Crypto($this->config->require('CONNECT_ENCRYPTION_KEY'));
+        $credentials = $crypto->encryptArray(TokenExchanger::credentialsFromPair($tokenPair, [
+            'header_name' => 'X-Shopify-Access-Token',
+            'header_value' => '',
+            'base_url' => 'https://' . $shop . '.myshopify.com',
+        ]));
+
+        $existing = $this->pdo->prepare('SELECT id FROM connect_connections WHERE shop = :shop AND connector_type_id = :type_id');
+        $existing->execute(['shop' => $shop, 'type_id' => $shopifyTypeId]);
+        $id = $existing->fetchColumn();
+        if ($id !== false) {
+            $this->pdo->prepare('UPDATE connect_connections SET credentials = :credentials, status = :status, updated_at = CURRENT_TIMESTAMP WHERE id = :id')
+                ->execute(['credentials' => $credentials, 'status' => 'pending', 'id' => $id]);
+
+            return (int) $id;
+        }
+        $this->pdo->prepare(
+            'INSERT INTO connect_connections (shop, connector_type_id, label, credentials, config, status, created_at)
+             VALUES (:shop, :type_id, :label, :credentials, :config, :status, CURRENT_TIMESTAMP)'
+        )->execute([
+            'shop' => $shop,
+            'type_id' => $shopifyTypeId,
+            'label' => 'Shopify (Neuinstallation)',
+            'credentials' => $credentials,
+            'config' => json_encode([]),
+            'status' => 'pending',
+        ]);
+
+        return (int) $this->pdo->lastInsertId();
     }
 }

@@ -37,6 +37,9 @@ final class MerchantDirectory
     /** @var array<string, string> Shopify-Token der alten Welt je Shop (nur fuer checkLegacyScopes, nie in all()) */
     private array $legacyTokens = [];
 
+    /** @var array<string, ?string> frischer Token aus Connect je Shop (nur getauschte Shops), null = keiner */
+    private array $connectTokens = [];
+
     /** @var array<string, string> helloCash-Token der alten Welt je Shop (hellocash_binding, nur fuer die Pruefung, nie in all()) */
     private array $legacyHelloCashTokens = [];
 
@@ -53,10 +56,39 @@ final class MerchantDirectory
     {
     }
 
-    /** Shopify-Token eines Shops der alten Welt (nur fuer Abfragen, nie anzeigen). Vorher all() aufrufen. */
+    /**
+     * Shopify-Token eines Shops der alten Welt (nur fuer Abfragen, nie anzeigen). Vorher all() aufrufen.
+     * Ist der Token schon gegen ein ablaufendes Paar getauscht (Connect\Shopify\TokenExchanger), ist der Token in
+     * oview_stores tot -- dann kommt der frische aus der Shopify-Connection in Connect.
+     */
     public function legacyToken(string $shop): ?string
     {
-        return $this->legacyTokens[$shop] ?? null;
+        if (!array_key_exists($shop, $this->connectTokens)) {
+            $this->connectTokens[$shop] = null;
+            try {
+                $stmt = $this->pdo->prepare(
+                    "SELECT c.id, c.credentials FROM connect_connections c
+                     JOIN connect_connector_types t ON t.id = c.connector_type_id
+                     WHERE c.shop = :shop AND t.type_key = 'shopify' ORDER BY c.id ASC LIMIT 1"
+                );
+                $stmt->execute(['shop' => $shop]);
+                $row = $stmt->fetch();
+                if ($row !== false) {
+                    $crypto = new \Connect\Security\Crypto($this->config->require('CONNECT_ENCRYPTION_KEY'));
+                    $credentials = $crypto->decryptArray((string) $row['credentials']);
+                    if (!empty($credentials['refresh_token'])) {
+                        $credentials = \Connect\Shopify\TokenRefresher::fromConfig($this->config)
+                            ->ensureFresh($this->pdo, $crypto, (int) $row['id'], $credentials);
+                        $token = trim((string) ($credentials['header_value'] ?? ''));
+                        $this->connectTokens[$shop] = $token !== '' ? $token : null;
+                    }
+                }
+            } catch (\Throwable) {
+                // dann bleibt der Token aus der alten Welt (wie bisher)
+            }
+        }
+
+        return $this->connectTokens[$shop] ?? ($this->legacyTokens[$shop] ?? null);
     }
 
     /** Fehler beim Lesen der alten Welt (dann fehlen deren Shops in der Liste). */
@@ -487,7 +519,7 @@ final class MerchantDirectory
      */
     public function checkLegacyShop(string $shop, \Connect\Http\HttpClient $http): array
     {
-        $token = $this->legacyTokens[$shop] ?? null;
+        $token = $this->legacyToken($shop);
         $granted = null;
         $error = null;
         $subscription = null;
@@ -553,7 +585,7 @@ final class MerchantDirectory
      */
     public function cancelLegacySubscription(string $shop, \Connect\Http\HttpClient $http): array
     {
-        $token = $this->legacyTokens[$shop] ?? null;
+        $token = $this->legacyToken($shop);
         if ($token === null || preg_match('/^[a-z0-9][a-z0-9\-]*$/i', $shop) !== 1) {
             throw new \RuntimeException('Kein Shopify-Token in der alten Welt für diesen Shop.');
         }

@@ -133,12 +133,21 @@ bin/scheduler.php      Hintergrund-Jobs (CLI, atomarer Claim, 1 Job je Aufruf, m
      neu, speichert `refresh_token_expires_at`, merkt Fehlschläge in `config.token_refresh`.
      Alle direkten Token-Leser nutzen `TokenRefresher::freshCredentials()`. `Shopify\TokenHealth`
      mailt täglich bei Fehlschlag oder bald ablaufendem Refresh-Token.
-  2. Umtausch pro Shop (`subject_token` = alter Token, `requested_token_type=…offline-access-token`,
-     `expiring=1`, serverseitig, Händler muss nichts tun) – **nur bei `live_in_connect = 1`**, weil der
-     Tausch unumkehrbar ist und den Token der alten Welt sofort widerruft. Erster Kandidat: Danys.
-  3. Neuinstallationen gleich mit `expiring=1`.
-  4. Falls Anfang Dezember 2026 noch Shops in der alten Welt sind: `oview_shopify_get_token()` holt
-     den Token per signiertem internem Aufruf von Connect.
+  2. ✅ (2026-12-21, noch nicht live getestet) **Connect ist alleiniger Token-Besitzer**, auch für Shops der alten Welt.
+     `Shopify\TokenExchanger` tauscht (`subject_token` = alter Token, `expiring=1`), per CLI
+     `php bin/exchange_tokens.php` (Trockenlauf ohne Argumente; `--shop=x --execute` oder `--all --execute`;
+     Shops mit `live_in_connect = 0` nur mit `--legacy-ready`, erst nach Upload der alten Welt mit Schritt 4).
+     Der Tausch ist unumkehrbar (alter Token sofort tot, auch in `oview_stores`); bei verlorener Antwort ist derselbe
+     Tausch 7 Tage wiederholbar. Marker „getauscht“ = `refresh_token` in den Credentials der Shopify-Connection.
+     `ShopProvisioner::provisionFromLegacy()` überschreibt ein vorhandenes Paar nie mit dem toten Token der alten Welt.
+  3. ✅ Neuinstallationen: `generate_token.php` (alte Welt) fordert `expiring=1` an und übergibt das Paar VOR dem Speichern
+     an `public/internal/refresh_token.php` (Body `token_pair`, 3 Versuche, sonst Abbruch ohne Installation). Unbekannte
+     Shops: `ShopProvisioner::storeTokenPair()` legt nur die Connection an, bewusst KEIN `connect_shops`-Eintrag (sonst
+     greift `provision_shop.php` nicht mehr).
+  4. ✅ Alte Welt holt den Token per `public/internal/get_token.php` (liefert min. 15 Min. Restlaufzeit; `inc/connect_token.php`
+     im oView-Repo, Cache 5 Min., „nicht getauscht“ 60 Sek.). `oview_shopify_get_token()`, `get_store_token()`,
+     `oview_connect_legacy_token_state()` nutzen sie; ohne Tausch gilt weiter der Token aus `oview_stores`.
+     `MerchantDirectory::legacyToken()` (Umstieg-Seite) nimmt bei getauschten Shops den Token aus Connect.
 - Verschlüsselung: getrennter Schlüssel für Link-Signaturen (`MessageService`) statt
   `CONNECT_ENCRYPTION_KEY`, AES-GCM statt CBC (braucht Neu-Verschlüsselung aller Credentials).
 - Typ-Kommentare teils ungenau (z. B. Rückgabe von `ProductComparisonService::compare()` ohne
