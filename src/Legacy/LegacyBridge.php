@@ -61,6 +61,36 @@ final class LegacyBridge
     }
 
     /**
+     * Alle Shopify-Tokens der alten Welt (neueste Zeile je Shop), nur lesend. Fuer bin/exchange_tokens.php --adopt-legacy.
+     *
+     * @return array<string, string> Shop-Name (ohne .myshopify.com) => Access-Token
+     */
+    public static function listShopifyTokens(Config $config): array
+    {
+        if (!self::isConfigured($config)) {
+            throw new \RuntimeException('Migrationsbruecke nicht konfiguriert: LEGACY_DB_* fehlt in connect/.env.');
+        }
+        $db = Database::connectTo(
+            $config->require('LEGACY_DB_HOST'),
+            $config->optional('LEGACY_DB_PORT', '3306'),
+            $config->require('LEGACY_DB_NAME'),
+            $config->require('LEGACY_DB_USER'),
+            $config->optional('LEGACY_DB_PASS')
+        );
+        $out = [];
+        foreach ($db->pdo()->query('SELECT store_url, access_token FROM oview_stores ORDER BY install_date DESC')->fetchAll() as $row) {
+            $storeUrl = (string) $row['store_url'];
+            $shop = str_contains($storeUrl, '.') ? substr($storeUrl, 0, (int) strpos($storeUrl, '.')) : $storeUrl;
+            if ($shop === '' || isset($out[$shop]) || trim((string) $row['access_token']) === '') {
+                continue;
+            }
+            $out[$shop] = trim((string) $row['access_token']);
+        }
+
+        return $out;
+    }
+
+    /**
      * Letzte Spuren je Shop in der alten Welt (nur lesend) -- zweite Sicherheit vor dem Entfernen
      * (admin/cleanup.php): kommen noch Bestellungen, Rechnungen, Lagerabgleiche, erfolgreiche
      * Shopify-Aufrufe oder Seitenaufrufe des Merchants, lebt der Shop.

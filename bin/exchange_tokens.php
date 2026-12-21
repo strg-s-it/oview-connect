@@ -15,6 +15,10 @@ declare(strict_types=1);
  *   php bin/exchange_tokens.php --shop=meinshop --execute            einen Shop tauschen
  *   php bin/exchange_tokens.php --all --execute                      alle Shops, die live in Connect sind
  *   php bin/exchange_tokens.php --all --execute --legacy-ready       zusaetzlich Shops der alten Welt
+ *   php bin/exchange_tokens.php --adopt-legacy ...                   Shops, die nur in der alten Welt stehen (noch keine
+ *                                                                    Connection in Connect), mit ihrem Token aufnehmen
+ *                                                                    (nur Connection, kein connect_shops-Eintrag)
+ *   --continue-on-error                                              nach einem Fehler beim naechsten Shop weitermachen
  *
  * --legacy-ready bestaetigt: die alte Welt mit get_token-Umstellung ist hochgeladen und getestet.
  * Ohne diese Angabe werden Shops mit live_in_connect = 0 uebersprungen.
@@ -32,15 +36,19 @@ use Connect\Config;
 use Connect\Connector\ConnectorFactory;
 use Connect\Database;
 use Connect\Http\HttpClient;
+use Connect\Legacy\LegacyBridge;
+use Connect\Legacy\ShopProvisioner;
 use Connect\Security\Crypto;
 use Connect\Shopify\TokenExchanger;
 use Connect\Shopify\TokenRefresher;
 
-$options = getopt('', ['shop:', 'all', 'execute', 'legacy-ready']);
+$options = getopt('', ['shop:', 'all', 'execute', 'legacy-ready', 'adopt-legacy', 'continue-on-error']);
 $onlyShop = isset($options['shop']) ? strtolower(trim((string) $options['shop'])) : null;
 $all = isset($options['all']);
 $execute = isset($options['execute']);
 $legacyReady = isset($options['legacy-ready']);
+$adoptLegacy = isset($options['adopt-legacy']);
+$continueOnError = isset($options['continue-on-error']);
 
 if ($execute && $onlyShop === null && !$all) {
     echo "Mit --execute bitte --shop=<name> oder --all angeben." . PHP_EOL;
@@ -53,6 +61,33 @@ $pdo = Database::connect($config)->pdo();
 $crypto = new Crypto($config->require('CONNECT_ENCRYPTION_KEY'));
 $exchanger = TokenExchanger::fromConfig($config);
 $factory = new ConnectorFactory($pdo, $crypto, new HttpClient(), TokenRefresher::fromConfig($config));
+
+// Shops, die nur in der alten Welt stehen: Connection mit dem Token aus oview_stores anlegen (nur mit --execute)
+if ($adoptLegacy) {
+    try {
+        $provisioner = new ShopProvisioner($pdo, $config);
+        $known = $pdo->query("SELECT DISTINCT c.shop FROM connect_connections c JOIN connect_connector_types t ON t.id = c.connector_type_id AND t.type_key = 'shopify'")->fetchAll(PDO::FETCH_COLUMN);
+        $known = array_flip(array_map('strval', $known));
+        foreach (LegacyBridge::listShopifyTokens($config) as $legacyShop => $legacyToken) {
+            if ($onlyShop !== null && $legacyShop !== $onlyShop) {
+                continue;
+            }
+            if (isset($known[$legacyShop])) {
+                continue;
+            }
+            if ($execute) {
+                $provisioner->adoptLegacyConnection($legacyShop, $legacyToken);
+                echo "Aus alter Welt aufgenommen: {$legacyShop}" . PHP_EOL;
+            } else {
+                echo "Würde aus alter Welt aufgenommen: {$legacyShop} (Trockenlauf)" . PHP_EOL;
+            }
+        }
+    } catch (\Throwable $e) {
+        echo 'FEHLER bei --adopt-legacy: ' . $e->getMessage() . PHP_EOL;
+        exit(1);
+    }
+    echo PHP_EOL;
+}
 
 $sql = "SELECT c.id, c.shop, c.credentials, c.status, COALESCE(s.live_in_connect, 0) AS live
         FROM connect_connections c
@@ -69,8 +104,8 @@ $stmt->execute($params);
 $rows = $stmt->fetchAll();
 
 if ($rows === []) {
-    echo 'Keine Shopify-Connection gefunden.' . PHP_EOL;
-    exit(1);
+    echo 'Keine Shopify-Connection gefunden.' . ($adoptLegacy ? '' : ' Shops, die nur in der alten Welt stehen, mit --adopt-legacy aufnehmen.') . PHP_EOL;
+    exit($adoptLegacy && !$execute ? 0 : 1);
 }
 
 printf("%-34s %-6s %-12s %s\n", 'Shop', 'Live', 'Token', 'Aktion');
@@ -118,16 +153,21 @@ foreach ($rows as $row) {
         if (!$test->success) {
             printf("%-34s %-6s %-12s %s\n", $shop, $live ? 'ja' : 'nein', $state, 'GETAUSCHT, aber Test fehlgeschlagen: ' . $test->message);
             $counts['failed']++;
-            echo 'Abbruch nach Fehler.' . PHP_EOL;
-            break;
+            if (!$continueOnError) {
+                echo 'Abbruch nach Fehler.' . PHP_EOL;
+                break;
+            }
+            continue;
         }
         printf("%-34s %-6s %-12s %s\n", $shop, $live ? 'ja' : 'nein', $state, $result === TokenExchanger::RESULT_EXCHANGED ? 'getauscht, Test ok' : 'schon getauscht');
         $counts['exchanged']++;
     } catch (\Throwable $e) {
         printf("%-34s %-6s %-12s %s\n", $shop, $live ? 'ja' : 'nein', $state, 'FEHLER: ' . $e->getMessage());
         $counts['failed']++;
-        echo 'Abbruch nach Fehler.' . PHP_EOL;
-        break;
+        if (!$continueOnError) {
+            echo 'Abbruch nach Fehler.' . PHP_EOL;
+            break;
+        }
     }
 }
 

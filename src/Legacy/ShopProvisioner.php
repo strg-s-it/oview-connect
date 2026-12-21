@@ -180,6 +180,45 @@ final class ShopProvisioner
     }
 
     /**
+     * Shop der alten Welt NUR fuer den Token-Tausch in Connect aufnehmen (bin/exchange_tokens.php --adopt-legacy):
+     * legt die Shopify-Connection mit dem Token aus oview_stores an, sonst nichts -- kein connect_shops-Eintrag,
+     * keine Cache-Jobs, keine Webhooks. Der Shop bleibt fuer Connect "unbekannt" und fuer die alte Welt unveraendert;
+     * Connect haelt danach nur sein Tokenpaar (get_token.php). Gibt es die Connection schon, passiert nichts.
+     *
+     * @return bool true = angelegt, false = war schon da
+     */
+    public function adoptLegacyConnection(string $shop, string $accessToken): bool
+    {
+        $shopifyTypeId = $this->pdo->query("SELECT id FROM connect_connector_types WHERE type_key = 'shopify'")->fetchColumn();
+        if ($shopifyTypeId === false) {
+            throw new \RuntimeException('Connector Type "shopify" fehlt in Connect (Migrationen ausgeführt?).');
+        }
+        $existing = $this->pdo->prepare('SELECT 1 FROM connect_connections WHERE shop = :shop AND connector_type_id = :type_id');
+        $existing->execute(['shop' => $shop, 'type_id' => $shopifyTypeId]);
+        if ($existing->fetchColumn() !== false) {
+            return false;
+        }
+        $crypto = new Crypto($this->config->require('CONNECT_ENCRYPTION_KEY'));
+        $this->pdo->prepare(
+            'INSERT INTO connect_connections (shop, connector_type_id, label, credentials, config, status, created_at)
+             VALUES (:shop, :type_id, :label, :credentials, :config, :status, CURRENT_TIMESTAMP)'
+        )->execute([
+            'shop' => $shop,
+            'type_id' => $shopifyTypeId,
+            'label' => 'Shopify (alte Welt, nur Token)',
+            'credentials' => $crypto->encryptArray([
+                'header_name' => 'X-Shopify-Access-Token',
+                'header_value' => $accessToken,
+                'base_url' => 'https://' . $shop . '.myshopify.com',
+            ]),
+            'config' => json_encode([]),
+            'status' => 'pending',
+        ]);
+
+        return true;
+    }
+
+    /**
      * Neuinstallation: frisches ablaufendes Tokenpaar der alten Welt (generate_token.php) sicher in Connect
      * ablegen, auch wenn der Shop hier noch unbekannt ist. Legt NUR die Connection an bzw. aktualisiert sie,
      * bewusst KEINEN connect_shops-Eintrag: dessen Fehlen steuert in der alten Welt, ob ein Neuinstallations-Shop
