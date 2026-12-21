@@ -252,43 +252,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'set_l
 // alten Welt (live_in_connect = 0) nur mit Bestaetigung "alte Welt umgestellt" (legacy_ack).
 // -----------------------------------------------------------------------
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'exchange_token') {
-    $exShop = strtolower(trim((string) ($_POST['shop'] ?? '')));
-    try {
-        $exStmt = $pdo->prepare(
-            "SELECT c.id, COALESCE(s.live_in_connect, 0) AS live
-             FROM connect_connections c
-             JOIN connect_connector_types t ON t.id = c.connector_type_id AND t.type_key = 'shopify'
-             LEFT JOIN connect_shops s ON s.shop = c.shop
-             WHERE c.shop = :shop ORDER BY c.id ASC LIMIT 1"
-        );
-        $exStmt->execute(['shop' => $exShop]);
-        $exRow = $exStmt->fetch();
-        if ($exRow === false) {
-            throw new \RuntimeException('Keine Shopify-Connection für diesen Shop.');
-        }
-        if ((int) $exRow['live'] !== 1 && ($_POST['legacy_ack'] ?? '') !== '1') {
-            throw new \RuntimeException('Shop läuft noch in der alten Welt: erst bestätigen, dass die alte Welt umgestellt ist (Häkchen oben).');
-        }
-        $exCrypto = new Crypto($config->require('CONNECT_ENCRYPTION_KEY'));
-        $exResult = \Connect\Shopify\TokenExchanger::fromConfig($config)->exchange($pdo, $exCrypto, (int) $exRow['id']);
-        if ($exResult === \Connect\Shopify\TokenExchanger::RESULT_ALREADY) {
-            $bridgeMessage = "Shop \"{$exShop}\" hatte schon ein ablaufendes Token.";
-            $bridgeMessageType = 'info';
-        } else {
-            $exFactory = new ConnectorFactory($pdo, $exCrypto, new HttpClient(), TokenRefresher::fromConfig($config));
-            $exTest = $exFactory->forConnection((int) $exRow['id'])->testConnection();
-            $pdo->prepare('UPDATE connect_connections SET status = :status, last_test_at = CURRENT_TIMESTAMP, last_test_result = :result WHERE id = :id')
-                ->execute(['status' => $exTest->success ? 'active' : 'error', 'result' => $exTest->message, 'id' => $exRow['id']]);
-            $bridgeMessage = $exTest->success
-                ? "Shop \"{$exShop}\": Token getauscht, Verbindungstest ok."
-                : "Shop \"{$exShop}\": Token getauscht, aber der Verbindungstest schlug fehl: " . $exTest->message;
-            $bridgeMessageType = $exTest->success ? 'success' : 'danger';
-        }
-    } catch (\Throwable $e) {
-        $bridgeMessage = "Token-Tausch für \"{$exShop}\" fehlgeschlagen: " . $e->getMessage();
-        $bridgeMessageType = 'danger';
-    }
+    $exchangeResult = \Connect\Shopify\TokenAdmin::exchangeShop($pdo, $config, (string) ($_POST['shop'] ?? ''), ($_POST['legacy_ack'] ?? '') === '1', false);
+    $bridgeMessage = $exchangeResult['message'];
+    $bridgeMessageType = $exchangeResult['type'];
 }
+
 $shops = $pdo->query(
     'SELECT s.shop, s.display_name, s.first_seen_at, s.last_seen_at, s.target_connection_id,
             ' . ($hasLiveColumn ? 's.live_in_connect, s.live_changed_at' : '0 AS live_in_connect, NULL AS live_changed_at') . ',
@@ -299,34 +267,8 @@ $shops = $pdo->query(
 
 // Token-Stand der Shopify-Connection je Shop: unbefristet (alt), ablaufend (Connect haelt das Paar),
 // Fehler beim Erneuern (config.token_refresh). Zugangsdaten werden nur gelesen, nie angezeigt.
-$tokenByShop = [];
 try {
-    $tokenCrypto = new Crypto($config->require('CONNECT_ENCRYPTION_KEY'));
-    foreach ($pdo->query(
-        "SELECT c.shop, c.credentials, c.config FROM connect_connections c
-         JOIN connect_connector_types t ON t.id = c.connector_type_id AND t.type_key = 'shopify' ORDER BY c.id DESC"
-    )->fetchAll() as $tokenRow) {
-        $tokenShop = (string) $tokenRow['shop'];
-        $info = ['state' => 'none', 'expires_at' => null, 'refresh_expires_at' => null, 'exchanged_at' => null, 'error' => null];
-        try {
-            $tokenCreds = $tokenCrypto->decryptArray((string) $tokenRow['credentials']);
-            if (!empty($tokenCreds['refresh_token'])) {
-                $info['state'] = 'expiring';
-                $info['expires_at'] = $tokenCreds['expires_at'] ?? null;
-                $info['refresh_expires_at'] = $tokenCreds['refresh_token_expires_at'] ?? null;
-            } elseif (!empty($tokenCreds['header_value'])) {
-                $info['state'] = 'permanent';
-            }
-            $tokenCfg = json_decode((string) ($tokenRow['config'] ?? ''), true);
-            if (is_array($tokenCfg)) {
-                $info['exchanged_at'] = $tokenCfg['token_exchanged_at'] ?? null;
-                $info['error'] = isset($tokenCfg['token_refresh']['error']) ? (string) $tokenCfg['token_refresh']['error'] : null;
-            }
-        } catch (\Throwable) {
-            $info['state'] = 'unreadable';
-        }
-        $tokenByShop[$tokenShop] = $info; // aelteste Connection je Shop gewinnt (ORDER BY id DESC, letzte Zuweisung)
-    }
+    $tokenByShop = \Connect\Shopify\TokenAdmin::states($pdo, new Crypto($config->require('CONNECT_ENCRYPTION_KEY')));
 } catch (\Throwable) {
     $tokenByShop = [];
 }

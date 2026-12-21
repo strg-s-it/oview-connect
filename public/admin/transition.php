@@ -53,6 +53,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'provi
 $directory = new MerchantDirectory($pdo, $config);
 $merchants = $directory->all();
 
+// "Token tauschen": Shopify-Token gegen ein ablaufendes Paar tauschen (Pflicht ab 1.1.2027, UNUMKEHRBAR).
+// Alle Shops dieser Seite laufen noch nicht in Connect -> nur mit Bestaetigung "alte Welt umgestellt".
+// Shops nur der alten Welt werden dabei mit ihrem Token aufgenommen (nur Connection, kein connect_shops).
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'exchange_token') {
+    $exchangeResult = \Connect\Shopify\TokenAdmin::exchangeShop($pdo, $config, (string) ($_POST['shop'] ?? ''), ($_POST['legacy_ack'] ?? '') === '1', true);
+    $flashMessage = $exchangeResult['message'];
+    $flashType = $exchangeResult['type'];
+}
+$tokenByShop = \Connect\Shopify\TokenAdmin::states($pdo, new Crypto($config->require('CONNECT_ENCRYPTION_KEY')));
+
 // "Abo beenden": beendet das Shopify-Abo eines noch nicht umgestellten Shops (wirklich, bei Shopify).
 // Die App bleibt installiert und laeuft weiter, Connect sperrt nichts. Nur mit eingetipptem Shop-Namen.
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'cancel_subscription') {
@@ -225,7 +235,7 @@ try {
 $isReady = static fn (array $m): bool => $m['scopes_missing'] === [] && $m['token'] === 'ok';
 $show = in_array($_GET['show'] ?? '', ['open', 'ready'], true) ? (string) $_GET['show'] : 'all';
 $world = in_array($_GET['world'] ?? '', ['legacy', 'connect'], true) ? (string) $_GET['world'] : 'all';
-$counts = ['all' => 0, 'ready' => 0, 'scopes' => 0, 'token' => 0];
+$counts = ['all' => 0, 'ready' => 0, 'scopes' => 0, 'token' => 0, 'exchanged' => 0];
 $rows = [];
 foreach ($merchants as $m) {
     if ($m['world'] === 'live') {
@@ -235,6 +245,7 @@ foreach ($merchants as $m) {
     $counts['ready'] += $isReady($m) ? 1 : 0;
     $counts['scopes'] += $m['scopes_missing'] === [] ? 1 : 0;
     $counts['token'] += $m['token'] === 'ok' ? 1 : 0;
+    $counts['exchanged'] += ($tokenByShop[$m['shop']]['state'] ?? '') === 'expiring' ? 1 : 0;
     if (($show === 'ready' && !$isReady($m)) || ($show === 'open' && $isReady($m))) {
         continue;
     }
@@ -262,9 +273,10 @@ require dirname(__DIR__) . '/app/_header.php';
         ['Noch nicht umgestellt', $counts['all'], null],
         ['Shopify-Berechtigungen erledigt', $counts['scopes'], $counts['all']],
         ['helloCash-Token erledigt', $counts['token'], $counts['all']],
+        ['Shopify-Token ablaufend (Pflicht ab 1.1.2027)', $counts['exchanged'], $counts['all']],
         ['Bereit zum Umzug', $counts['ready'], $counts['all']],
     ] as [$label, $value, $of]): ?>
-        <div class="col-sm-6 col-lg-3">
+        <div class="col-sm-6 col-lg">
             <div class="card card-sm"><div class="card-body">
                 <div class="text-secondary small"><?php echo $e($label); ?></div>
                 <div class="h2 mb-0"><?php echo (int) $value; ?><?php echo $of !== null ? '<span class="text-secondary fs-4"> / ' . (int) $of . '</span>' : ''; ?></div>
@@ -285,7 +297,8 @@ require dirname(__DIR__) . '/app/_header.php';
                 <a href="<?php echo $e($query(['world' => $key])); ?>" class="btn btn-sm<?php echo $world === $key ? ' btn-primary' : ''; ?>"><?php echo $e($label); ?></a>
             <?php endforeach; ?>
         </div>
-        <div class="card-actions d-flex gap-2">
+        <div class="card-actions d-flex gap-2 align-items-center">
+            <label class="form-check m-0 small" title="Erst ankreuzen, wenn die alte Welt (inc/connect_token.php und die geänderten Dateien) hochgeladen ist: sonst steht sie nach dem Tausch ohne gültigen Token da"><input type="checkbox" id="legacy-ready" class="form-check-input"><span class="form-check-label">alte Welt umgestellt</span></label>
             <form method="post" class="m-0"><input type="hidden" name="action" value="check_scopes"><button type="submit" class="btn btn-sm" title="Scopes aller noch nicht umgestellten Shops (alte und neue Welt) live bei Shopify abfragen">Berechtigungen jetzt prüfen</button></form>
             <form method="post" class="m-0"><input type="hidden" name="action" value="check_hellocash"><button type="submit" class="btn btn-sm" title="Bestehenden helloCash-Token der Shops der alten Welt gegen die API v2 prüfen (nur lesend) – wer schon einen neuen Token hat, muss nichts mehr tun">helloCash-Token prüfen</button></form>
             <a href="cleanup.php" class="btn btn-sm">Aufräumen (nicht erreichbare Shops)</a>
@@ -294,7 +307,7 @@ require dirname(__DIR__) . '/app/_header.php';
     </div>
     <div class="table-responsive">
         <table class="table table-vcenter card-table">
-            <thead><tr><th>Shop</th><th>Welt</th><th>Shopify-Berechtigungen</th><th>helloCash-Token</th><th>Letzte Abbuchung</th><th>Letzte Nachricht</th><th></th></tr></thead>
+            <thead><tr><th>Shop</th><th>Welt</th><th>Shopify-Berechtigungen</th><th>Shopify-Token</th><th>helloCash-Token</th><th>Letzte Abbuchung</th><th>Letzte Nachricht</th><th></th></tr></thead>
             <tbody>
                 <?php foreach ($rows as $m): ?>
                     <?php $last = $lastMessages[$m['shop']] ?? null; ?>
@@ -321,6 +334,31 @@ require dirname(__DIR__) . '/app/_header.php';
                                 <div class="text-secondary">fehlt: <?php echo $e(implode(', ', $m['scopes_missing'])); ?></div>
                             <?php endif; ?>
                             <div class="text-secondary"><?php echo $m['scopes_checked_at'] !== null ? 'geprüft ' . $e(substr((string) $m['scopes_checked_at'], 0, 16)) : ($m['scopes_missing'] !== null ? 'Stand alte Welt' : ''); ?></div>
+                        </td>
+                        <td class="small">
+                            <?php
+                            $ti = $tokenByShop[(string) $m['shop']] ?? null;
+                            $fmtTime = static fn ($v): string => $v !== null && $v !== '' ? date('d.m.Y H:i', (int) strtotime((string) $v)) : '–';
+                            ?>
+                            <?php if ($ti !== null && $ti['state'] === 'expiring'): ?>
+                                <span class="badge <?php echo $ti['error'] !== null ? 'bg-red-lt' : 'bg-green-lt'; ?>"><?php echo $ti['error'] !== null ? 'Erneuern fehlgeschlagen' : '✓ ablaufend'; ?></span>
+                                <div class="text-secondary text-nowrap">Access bis <?php echo $e($fmtTime($ti['expires_at'])); ?></div>
+                                <div class="text-secondary text-nowrap" title="Jede Erneuerung verlängert den Refresh-Token um 90 Tage">Refresh bis <?php echo $e($fmtTime($ti['refresh_expires_at'])); ?></div>
+                                <?php if ($ti['exchanged_at'] !== null): ?><div class="text-secondary">getauscht <?php echo $e($fmtTime($ti['exchanged_at'])); ?></div><?php endif; ?>
+                                <?php if ($ti['error'] !== null): ?><div class="text-danger" style="max-width:220px" title="<?php echo $e($ti['error']); ?>"><?php echo $e(mb_strimwidth($ti['error'], 0, 80, '…')); ?></div><?php endif; ?>
+                            <?php elseif ($ti !== null && $ti['state'] === 'unreadable'): ?>
+                                <span class="badge bg-red-lt">nicht lesbar</span>
+                            <?php else: ?>
+                                <span class="badge bg-yellow-lt" title="Unbefristeter Offline-Token: muss gegen ein ablaufendes Token getauscht werden (Pflicht ab 1.1.2027)">unbefristet</span>
+                                <?php if ($ti === null || $ti['state'] === 'none'): ?><div class="text-secondary">noch nicht in Connect aufgenommen</div><?php endif; ?>
+                                <?php $exConfirm = 'Shopify-Token von "' . $m['shop'] . '" JETZT tauschen? Das ist unumkehrbar: der alte Token wird sofort ungültig, die alte Welt holt ihren Token danach von Connect.'; ?>
+                                <form method="post" class="m-0 mt-1" onsubmit="if (!document.getElementById('legacy-ready').checked) { alert('Erst oben „alte Welt umgestellt“ ankreuzen.'); return false; } this.legacy_ack.value = '1'; return confirm(<?php echo $e(json_encode($exConfirm, JSON_UNESCAPED_UNICODE)); ?>);">
+                                    <input type="hidden" name="action" value="exchange_token">
+                                    <input type="hidden" name="shop" value="<?php echo $e($m['shop']); ?>">
+                                    <input type="hidden" name="legacy_ack" value="">
+                                    <button type="submit" class="btn btn-sm py-0 btn-outline-primary"><?php echo $ti === null || $ti['state'] === 'none' ? 'Aufnehmen und tauschen' : 'Jetzt tauschen'; ?></button>
+                                </form>
+                            <?php endif; ?>
                         </td>
                         <td class="small">
                             <?php echo [
@@ -363,7 +401,7 @@ require dirname(__DIR__) . '/app/_header.php';
                     </tr>
                 <?php endforeach; ?>
                 <?php if ($rows === []): ?>
-                    <tr><td colspan="7" class="text-secondary">Keine Shops in dieser Ansicht.</td></tr>
+                    <tr><td colspan="8" class="text-secondary">Keine Shops in dieser Ansicht.</td></tr>
                 <?php endif; ?>
             </tbody>
         </table>
