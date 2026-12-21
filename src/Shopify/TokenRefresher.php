@@ -39,6 +39,9 @@ final class TokenRefresher
     /** Sicherheitspuffer, damit ein Token nicht mitten in einem laufenden Aufruf ablaeuft */
     private const EXPIRY_BUFFER_SECONDS = 60;
 
+    /** @var array<int, string> je Connection: Token-Zustand beim letzten ensureFresh() in diesem Prozess (fuer das Lauf-Log) */
+    private static array $lastNotes = [];
+
     public function __construct(
         private readonly HttpClient $httpClient,
         private readonly string $clientId,
@@ -88,6 +91,8 @@ final class TokenRefresher
     public function ensureFresh(PDO $pdo, Crypto $crypto, int $connectionId, array $credentials, int $minValiditySeconds = self::EXPIRY_BUFFER_SECONDS): array
     {
         if (!self::needsRefresh($credentials, $minValiditySeconds)) {
+            self::note($connectionId, $credentials, false);
+
             return $credentials;
         }
 
@@ -109,6 +114,7 @@ final class TokenRefresher
                 if ($ownTransaction) {
                     $pdo->commit();
                 }
+                self::note($connectionId, $current, false);
 
                 return $current;
             }
@@ -136,6 +142,7 @@ final class TokenRefresher
             if ($ownTransaction) {
                 $pdo->commit();
             }
+            self::note($connectionId, $current, true);
 
             return $current;
         } catch (\Throwable $e) {
@@ -145,6 +152,33 @@ final class TokenRefresher
 
             throw $e;
         }
+    }
+
+    /**
+     * Token-Zustand der Connection beim letzten ensureFresh() in diesem Prozess, als Zeile fuers Lauf-Log
+     * (SyncRunner), z.B. "Shopify-Token: ablaufend, soeben erneuert, gueltig bis 09:19:06". Null = keine Shopify-Connection.
+     * Enthaelt nie den Token selbst.
+     */
+    public static function lastNote(int $connectionId): ?string
+    {
+        return self::$lastNotes[$connectionId] ?? null;
+    }
+
+    /** @param array<string, mixed> $credentials */
+    private static function note(int $connectionId, array $credentials, bool $refreshed): void
+    {
+        $host = parse_url((string) ($credentials['base_url'] ?? ''), PHP_URL_HOST);
+        if (!is_string($host) || !str_ends_with(strtolower($host), '.myshopify.com')) {
+            return;
+        }
+        if (empty($credentials['refresh_token'])) {
+            self::$lastNotes[$connectionId] = 'Shopify-Token: unbefristet (noch nicht gegen ein ablaufendes getauscht)';
+
+            return;
+        }
+        $expires = isset($credentials['expires_at']) ? strtotime((string) $credentials['expires_at']) : false;
+        self::$lastNotes[$connectionId] = 'Shopify-Token: ablaufend, ' . ($refreshed ? 'soeben erneuert' : 'noch gültig, nicht erneuert')
+            . ($expires !== false ? ', gültig bis ' . date('H:i:s', $expires) : '');
     }
 
     /**

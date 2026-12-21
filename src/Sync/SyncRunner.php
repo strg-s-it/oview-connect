@@ -203,6 +203,10 @@ final class SyncRunner
             $connectionId = (int) $mapping['source_connection_id'];
             $this->log("Baue Connector für Connection #{$connectionId} auf ...");
             $connector = $this->connectorFactory->forConnection($connectionId);
+            $tokenNote = \Connect\Shopify\TokenRefresher::lastNote($connectionId);
+            if ($tokenNote !== null) {
+                $this->log($tokenNote);
+            }
             $object = $this->connectorFactory->objectDefinitionById((int) $mapping['source_object_id']);
             $this->log("Object \"{$object->key}\" aufgelöst, starte Cache-Refresh (unbegrenzt) ...");
 
