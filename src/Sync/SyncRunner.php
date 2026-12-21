@@ -266,6 +266,13 @@ final class SyncRunner
                     $cursorUpdateStmt = $this->pdo->prepare('UPDATE connect_sync_jobs SET cursor_state = :cursor_state WHERE id = :id');
                     $cursorUpdateStmt->execute(['cursor_state' => $hydrateResult['cursorState'], 'id' => $jobId]);
                 }
+            } elseif ($jobId !== null) {
+                // Kein Detail-Nachladen (mehr) an diesem Object (z.B. auf eine Zusatzliste umgestellt): einen von frueher
+                // geerbten Cursor loeschen. Sonst bleibt er an jeder neuen Job-Zeile haengen (bin/scheduler.php uebernimmt
+                // ihn) und der Scheduler plant den Job JEDE MINUTE neu ein ("Detail-Nachladen noch nicht komplett"),
+                // obwohl nichts nachzuladen ist.
+                $this->pdo->prepare('UPDATE connect_sync_jobs SET cursor_state = NULL WHERE id = :id AND cursor_state IS NOT NULL')
+                    ->execute(['id' => $jobId]);
             }
 
             $duration = round(microtime(true) - $startedAt, 1);
