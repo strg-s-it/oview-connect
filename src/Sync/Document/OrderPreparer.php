@@ -464,7 +464,7 @@ final class OrderPreparer
      * @param list<array<string, mixed>> $items bereits aufbereitete Artikelpositionen
      * @return list<array<string, mixed>>
      */
-    private function shippingLines(array $orderRow, bool $pricesIncludeTax, float &$computedTotalTax, array &$notes, array $items = []): array
+    private function primaryShippingLines(array $orderRow, bool $pricesIncludeTax, float &$computedTotalTax, array &$notes, array $items = []): array
     {
         $shippingPrice = (float) ($orderRow['shipping_discounted_price'] ?? $orderRow['shipping_price'] ?? 0);
         $shippingOriginal = (float) ($orderRow['shipping_original_price'] ?? 0);
@@ -554,6 +554,98 @@ final class OrderPreparer
             $rateLabels = implode(', ', array_map(static fn (array $r): string => round($r['rate'], 2) . '%', $rateInfos));
             $notes[] = "Versand auf {$count} Steuersätze aufgeteilt ({$rateLabels}).";
         }
+
+        return $lines;
+    }
+
+    /**
+     * Versand der Bestellung: Normalfall (eine Versandzeile) wie bisher ueber primaryShippingLines().
+     *
+     * Bestellung bearbeitet, mehrere Versandzeilen (Bestellung #12674: Zeile 1 = 9,95, eine Zeile
+     * entfernt, eine neue Zeile = 3,09): Die Abfrage liefert ab Migration 0118 ALLE Versandzeilen
+     * (Feld shipping_lines) mit aktuellem Preis (nach Erstattung und Rabatt) und Entfernt-Kennzeichen.
+     * Dann gilt: entfernte Zeilen und Zeilen ohne aktuellen Preis fallen weg, die erste Zeile (falls
+     * noch aktiv) laeuft wie bisher (inkl. Aufteilung auf mehrere Steuersaetze), jede weitere aktive
+     * Zeile wird eine eigene Position mit ihrem Steuersatz. Eine weitere Zeile mit mehreren
+     * Steuersaetzen oder unplausibler Steuer bricht ab (Beleg nicht angelegt) -- Shopifys Gesamtbetrag
+     * und -steuer werden danach ohnehin gegengeprueft (Steuer- und Betrags-Kontrolle).
+     * Ohne das Feld (Migration fehlt, Cache-Datensatz aus read_list) bleibt alles beim alten Verhalten.
+     *
+     * @param array<string, mixed> $orderRow
+     * @param list<string> $notes
+     * @param list<array<string, mixed>> $items bereits aufbereitete Artikelpositionen
+     * @return list<array<string, mixed>>
+     */
+    private function shippingLines(array $orderRow, bool $pricesIncludeTax, float &$computedTotalTax, array &$notes, array $items = []): array
+    {
+        $entries = [];
+        foreach ((array) ($orderRow['shipping_lines'] ?? []) as $entry) {
+            if (is_array($entry)) {
+                $entries[] = $entry;
+            }
+        }
+
+        if (count($entries) <= 1) {
+            return $this->primaryShippingLines($orderRow, $pricesIncludeTax, $computedTotalTax, $notes, $items);
+        }
+
+        $active = [];
+        foreach ($entries as $index => $entry) {
+            $removed = filter_var($entry['shipping_line_removed'] ?? false, FILTER_VALIDATE_BOOLEAN);
+            if (!$removed && (float) ($entry['shipping_line_price'] ?? 0) > 0.004) {
+                $active[] = $index;
+            }
+        }
+
+        if ($active === [0]) {
+            return $this->primaryShippingLines($orderRow, $pricesIncludeTax, $computedTotalTax, $notes, $items);
+        }
+        if ($active === []) {
+            // Erste Zeile entfernt und nichts anderes aktiv: kein Versand. Erste Zeile aktiv, aber gratis
+            // (Preis 0): bisheriger Weg (Gratisversand mit Versandrabatt).
+            $firstRemoved = filter_var($entries[0]['shipping_line_removed'] ?? false, FILTER_VALIDATE_BOOLEAN);
+
+            return $firstRemoved
+                ? []
+                : $this->primaryShippingLines($orderRow, $pricesIncludeTax, $computedTotalTax, $notes, $items);
+        }
+
+        $lines = [];
+        foreach ($active as $index) {
+            if ($index === 0) {
+                foreach ($this->primaryShippingLines($orderRow, $pricesIncludeTax, $computedTotalTax, $notes, $items) as $line) {
+                    $lines[] = $line;
+                }
+                continue;
+            }
+
+            $entry = $entries[$index];
+            $title = trim((string) ($entry['shipping_line_title'] ?? ''));
+            $price = round((float) ($entry['shipping_line_price'] ?? 0), 2);
+            $tax = round((float) ($entry['shipping_line_tax'] ?? 0), 2);
+            $rate = (float) ($entry['shipping_line_rate'] ?? 0);
+
+            if ($tax < 0.005) {
+                // Wie bei Artikelpositionen (#1218): Shopifys Betrag zaehlt, nicht ein nomineller Satz.
+                $tax = 0.0;
+                $rate = 0.0;
+            } else {
+                $expected = $pricesIncludeTax ? $price * $rate / (1 + $rate) : $price * $rate;
+                if ($rate <= 0 || abs($expected - $tax) > 0.02) {
+                    throw new \RuntimeException(
+                        'Die zusätzliche Versandzeile "' . ($title !== '' ? $title : 'ohne Bezeichnung') . '" (' . number_format($price, 2, '.', '')
+                        . ' EUR, Steuer ' . number_format($tax, 2, '.', '') . ' EUR) hat mehrere Steuersätze oder eine unplausible Steuer -- Beleg zur Sicherheit nicht angelegt.'
+                    );
+                }
+            }
+
+            $gross = $pricesIncludeTax ? $price : round($price + $tax, 2);
+            $computedTotalTax += $tax;
+            $lines[] = self::shippingLine($title !== '' ? 'Versand (' . $title . ')' : 'Versand', $gross, $gross, $rate * 100, $tax, false);
+        }
+
+        $notes[] = 'Versand besteht aus ' . count($active) . ' aktiven Versandzeilen (Bestellung bearbeitet), '
+            . (count($entries) - count($active)) . ' entfernte oder wertlose Zeile(n) nicht berechnet.';
 
         return $lines;
     }

@@ -229,6 +229,21 @@ require dirname(__DIR__) . '/app/_header.php';
                         <dd class="col-8"><?php echo ($preview['include_tax'] ?? true) ? 'ja (brutto)' : 'nein (netto)'; ?></dd>
                         <dt class="col-4">Versand original / bezahlt</dt>
                         <dd class="col-8"><?php echo $num($record['shipping_original_price'] ?? null); ?> / <?php echo $num($record['shipping_discounted_price'] ?? $record['shipping_price'] ?? null); ?></dd>
+                        <?php $shipLines = array_values(array_filter((array) ($record['shipping_lines'] ?? []), 'is_array')); ?>
+                        <?php if ($shipLines !== []): ?>
+                            <dt class="col-4">Versandzeilen (alle, nur Live-Abruf)</dt>
+                            <dd class="col-8">
+                                <?php foreach ($shipLines as $shipLine): ?>
+                                    <?php $isRemoved = filter_var($shipLine['shipping_line_removed'] ?? false, FILTER_VALIDATE_BOOLEAN); ?>
+                                    <span class="<?php echo $isRemoved ? 'text-secondary text-decoration-line-through' : ''; ?>">
+                                        <?php echo $e((string) ($shipLine['shipping_line_title'] ?? '')); ?>:
+                                        <?php echo $num($shipLine['shipping_line_price'] ?? null); ?>,
+                                        Steuer <?php echo $num($shipLine['shipping_line_tax'] ?? null); ?>
+                                    </span>
+                                    <?php echo $isRemoved ? '<span class="badge bg-secondary-lt">entfernt</span>' : ''; ?><br>
+                                <?php endforeach; ?>
+                            </dd>
+                        <?php endif; ?>
                         <dt class="col-4">Versand-Steuerzeilen</dt>
                         <dd class="col-8">
                             <?php $taxLines = (array) ($record['shipping_tax_lines'] ?? []); ?>
