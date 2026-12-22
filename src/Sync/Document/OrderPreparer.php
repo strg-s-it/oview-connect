@@ -639,9 +639,34 @@ final class OrderPreparer
                 }
             }
 
+            // Shopify meldet bei kleinen Betraegen einen rechnerischen Satz (0,28 auf 3,09 = 9,8803 %), den es in
+            // keinem Kassensystem gibt (helloCash: tax_rate_not_found). Passt ein Satz, den die Bestellung ohnehin hat
+            // (Artikelpositionen), auf den Cent zum Steuerbetrag und liegt hoechstens 0,5 Prozentpunkte daneben,
+            // gilt dieser. Sonst bleibt Shopifys Satz (der Beleg scheitert dann sichtbar statt falsch zu werden).
+            $ratePercent = $rate * 100;
+            $bestRate = null;
+            if ($tax > 0) {
+                foreach ($items as $item) {
+                    $knownPercent = round((float) ($item['tax_rate_percent'] ?? 0), 4);
+                    $knownFraction = $knownPercent / 100;
+                    if ($knownPercent <= 0 || abs($knownPercent - $ratePercent) >= 0.5) {
+                        continue;
+                    }
+                    $expectedKnown = $pricesIncludeTax ? $price * $knownFraction / (1 + $knownFraction) : $price * $knownFraction;
+                    if (abs($expectedKnown - $tax) <= 0.011 && ($bestRate === null || abs($knownPercent - $ratePercent) < abs($bestRate - $ratePercent))) {
+                        $bestRate = $knownPercent;
+                    }
+                }
+            }
+            if ($bestRate !== null && abs($bestRate - $ratePercent) > 0.0001) {
+                $notes[] = 'Versandzeile "' . ($title !== '' ? $title : 'Versand') . '": Shopifys rechnerischer Satz ' . round($ratePercent, 4)
+                    . ' % auf den Bestellsatz ' . round($bestRate, 4) . ' % gesetzt (Steuerbetrag passt auf den Cent).';
+                $ratePercent = $bestRate;
+            }
+
             $gross = $pricesIncludeTax ? $price : round($price + $tax, 2);
             $computedTotalTax += $tax;
-            $lines[] = self::shippingLine($title !== '' ? 'Versand (' . $title . ')' : 'Versand', $gross, $gross, $rate * 100, $tax, false);
+            $lines[] = self::shippingLine($title !== '' ? 'Versand (' . $title . ')' : 'Versand', $gross, $gross, $ratePercent, $tax, false);
         }
 
         $notes[] = 'Versand besteht aus ' . count($active) . ' aktiven Versandzeilen (Bestellung bearbeitet), '
