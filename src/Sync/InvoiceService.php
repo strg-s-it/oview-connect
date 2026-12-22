@@ -374,10 +374,12 @@ final class InvoiceService
         }
 
         return sprintf(
-            'Diagnose: Positionen %s; Versand original %s, rabattiert %s, Steuer (Satz/Betrag) %s; Shopify total_price %s, total_tax %s.',
+            'Diagnose: Positionen %s; Versand original %s, rabattiert %s (erste Versandzeile), Versand gesamt laut Shopify %s, Steuer (Satz/Betrag) %s; Shopify total_price %s, total_tax %s.',
             implode(' ', $parts) ?: '-',
             (string) ($orderRow['shipping_original_price'] ?? 'n/a'),
             (string) ($orderRow['shipping_discounted_price'] ?? $orderRow['shipping_price'] ?? 'n/a'),
+            // totalShippingPriceSet: Summe ALLER Versandzeilen; weicht sie von der ersten Zeile ab, gibt es mehrere
+            (string) ($orderRow['shipping_price'] ?? 'n/a'),
             implode(',', $shippingTax) ?: '-',
             (string) ($orderRow['total_price'] ?? 'n/a'),
             (string) ($orderRow['total_tax'] ?? 'n/a')

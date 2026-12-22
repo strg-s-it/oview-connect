@@ -14,13 +14,21 @@ declare(strict_types=1);
  * (OrderPreparer::prepare, reine Berechnung), (3) die Rohdaten. Personenbezogene Felder (Name,
  * Adresse, E-Mail, Telefon) sind standardmaessig ausgeblendet, "mit Personendaten" blendet sie ein.
  * Bestellungen aelter als das Cache-Fenster (90 Tage) sind nicht (mehr) vorhanden.
+ *
+ * Mit "live=1" wird der Datensatz zusaetzlich per readOne() direkt bei Shopify gelesen (derselbe Weg
+ * wie Retry und Webhook der Rechnung, zeigt den Stand NACH Bearbeitungen). Nur lesen: der Cache
+ * wird nicht veraendert. Noetig, weil der Zwischenspeicher bearbeitete Bestellungen mit altem Stand zeigt.
  */
 
 require dirname(__DIR__, 2) . '/vendor/autoload.php';
 
 use Connect\Auth\AdminAuth;
 use Connect\Config;
+use Connect\Connector\ConnectorFactory;
 use Connect\Database;
+use Connect\Http\HttpClient;
+use Connect\Security\Crypto;
+use Connect\Shopify\TokenRefresher;
 use Connect\Sync\Document\OrderPreparer;
 
 $config = Config::load();
@@ -35,6 +43,7 @@ $e = static fn (?string $s): string => htmlspecialchars((string) $s, ENT_QUOTES,
 $shop = trim((string) ($_GET['shop'] ?? ''));
 $orderInput = trim((string) ($_GET['order'] ?? ''));
 $showPersonal = ($_GET['personal'] ?? '') === '1';
+$wantLive = ($_GET['live'] ?? '') === '1';
 // Nur Zeichen, die in Bestellnummern vorkommen (auch fuer LIKE unkritisch)
 $orderNumber = ltrim($orderInput, '#');
 $orderValid = $orderNumber !== '' && preg_match('/^[A-Za-z0-9._-]{1,40}$/', $orderNumber) === 1;
@@ -62,6 +71,8 @@ $mask = static function (mixed $value) use (&$mask, $isPersonalKey): mixed {
 $record = null;
 $fetchedAt = null;
 $status = null;
+$isLive = false;
+$cachedTotals = null;
 $preview = null;
 $message = null;
 
@@ -101,6 +112,32 @@ if ($shop !== '' && $orderValid) {
                 $record = $decoded;
                 $fetchedAt = (string) $found['fetched_at'];
                 $status = (string) $found['status'];
+
+                // Live-Abruf bei Shopify (nur Lesen). Die Shopify-ID kommt aus dem Cache-Datensatz.
+                if ($wantLive) {
+                    $shopifyId = trim((string) ($decoded['shopify_id'] ?? ''));
+                    if ($shopifyId === '') {
+                        $message = 'Live-Abruf nicht möglich: Der Datensatz hat keine Shopify-ID.';
+                    } else {
+                        try {
+                            $factory = new ConnectorFactory($pdo, new Crypto($config->require('CONNECT_ENCRYPTION_KEY')), new HttpClient(), TokenRefresher::fromConfig($config));
+                            $liveRow = $factory->forConnection($connectionId)->readOne('order', ['id' => $shopifyId]);
+                            if (is_array($liveRow)) {
+                                $cachedTotals = [
+                                    'total_price' => $decoded['total_price'] ?? null,
+                                    'total_tax' => $decoded['total_tax'] ?? null,
+                                    'shipping_price' => $decoded['shipping_price'] ?? null,
+                                ];
+                                $record = $liveRow;
+                                $isLive = true;
+                            } else {
+                                $message = 'Live-Abruf: Shopify hat die Bestellung nicht geliefert. Angezeigt wird der Zwischenspeicher.';
+                            }
+                        } catch (\Throwable $ex) {
+                            $message = 'Live-Abruf fehlgeschlagen: ' . $ex->getMessage() . ' Angezeigt wird der Zwischenspeicher.';
+                        }
+                    }
+                }
                 try {
                     $priceStmt = $pdo->prepare('SELECT shopify_prices_include_tax FROM connect_shops WHERE shop = :shop');
                     $priceStmt->execute(['shop' => $shop]);
@@ -152,9 +189,13 @@ require dirname(__DIR__) . '/app/_header.php';
                         <input type="text" name="order" class="form-control" value="<?php echo $e($orderInput); ?>" placeholder="z. B. 11134" autocomplete="off">
                     </div>
                     <div class="col-md-3">
-                        <label class="form-check mb-2">
+                        <label class="form-check mb-1">
                             <input type="checkbox" name="personal" value="1" class="form-check-input" <?php echo $showPersonal ? 'checked' : ''; ?>>
                             <span class="form-check-label">mit Personendaten</span>
+                        </label>
+                        <label class="form-check mb-2">
+                            <input type="checkbox" name="live" value="1" class="form-check-input" <?php echo $wantLive ? 'checked' : ''; ?>>
+                            <span class="form-check-label">live von Shopify lesen</span>
                         </label>
                     </div>
                     <div class="col-md-2"><button type="submit" class="btn btn-primary w-100">Anzeigen</button></div>
@@ -175,7 +216,15 @@ require dirname(__DIR__) . '/app/_header.php';
                 <div class="card-body">
                     <dl class="row mb-0">
                         <dt class="col-4">Zwischenspeicher</dt>
-                        <dd class="col-8">Stand <?php echo $e($fetchedAt); ?> (<?php echo $e($status); ?>)</dd>
+                        <dd class="col-8">
+                            <?php if ($isLive): ?>
+                                <strong>Live von Shopify gelesen.</strong> Zwischenspeicher zum Vergleich: Stand <?php echo $e($fetchedAt); ?>, Gesamt <?php echo $num($cachedTotals['total_price'] ?? null); ?>, Steuer <?php echo $num($cachedTotals['total_tax'] ?? null); ?>, Versand gesamt <?php echo $num($cachedTotals['shipping_price'] ?? null); ?>
+                            <?php else: ?>
+                                Stand <?php echo $e($fetchedAt); ?> (<?php echo $e($status); ?>)
+                            <?php endif; ?>
+                        </dd>
+                        <dt class="col-4">Versand gesamt (alle Versandzeilen)</dt>
+                        <dd class="col-8"><?php echo $num($record['shipping_price'] ?? null); ?></dd>
                         <dt class="col-4">Preise inkl. Steuer (Shop-Einstellung)</dt>
                         <dd class="col-8"><?php echo ($preview['include_tax'] ?? true) ? 'ja (brutto)' : 'nein (netto)'; ?></dd>
                         <dt class="col-4">Versand original / bezahlt</dt>
@@ -195,7 +244,7 @@ require dirname(__DIR__) . '/app/_header.php';
                             <?php endif; ?>
                         </dd>
                         <dt class="col-4">Steuer gesamt / Gesamtbetrag</dt>
-                        <dd class="col-8"><?php echo $num($record['total_tax'] ?? null); ?> / <?php echo $num($record['gross_total'] ?? null); ?></dd>
+                        <dd class="col-8"><?php echo $num($record['total_tax'] ?? null); ?> / <?php echo $num($record['total_price'] ?? $record['gross_total'] ?? null); ?></dd>
                     </dl>
                 </div>
             </div>
