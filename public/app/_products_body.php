@@ -641,9 +641,14 @@ require __DIR__ . '/_header.php';
                                 <div class="form-label">Felder</div>
                                 <div class="d-flex flex-wrap gap-3">
                                     <?php foreach ($fieldSyncCaps['roles'] as $fsRole => $fsInfo): ?>
-                                        <?php $fsCount = (int) ($totalCounts[$fsRole . '_diff'] ?? 0); ?>
+                                        <?php
+                                        $fsCount = (int) ($totalCounts[$fsRole . '_diff'] ?? 0);
+                                        // Ist ein Abweichungs-Filter aktiv (z. B. "Barcode weicht ab"), ist nur dieses Feld vorgewählt;
+                                        // sonst alle Felder mit Abweichungen.
+                                        $fsChecked = in_array($filter, $fieldDiffKeys, true) ? ($filter === $fsRole . '_diff') : $fsCount > 0;
+                                        ?>
                                         <label class="form-check mb-0">
-                                            <input type="checkbox" class="form-check-input fs-role" value="<?php echo $e($fsRole); ?>" <?php echo $fsCount > 0 ? 'checked' : ''; ?>>
+                                            <input type="checkbox" class="form-check-input fs-role" value="<?php echo $e($fsRole); ?>" <?php echo $fsChecked ? 'checked' : ''; ?>>
                                             <span class="form-check-label"><?php echo $e($fsInfo['label']); ?> <span class="badge bg-secondary-lt ms-1"><?php echo $fsCount; ?></span></span>
                                         </label>
                                     <?php endforeach; ?>
