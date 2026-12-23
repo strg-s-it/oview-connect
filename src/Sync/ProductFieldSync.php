@@ -169,6 +169,11 @@ GRAPHQL;
                 }
                 $shopifyValue = $role === 'title' ? self::trimmedOrNull($row['shopify_title']) : $row['shopify_' . $role];
                 $targetValue = $role === 'title' ? self::trimmedOrNull($row['target_label']) : $row['target_' . $role];
+                // Kassenartikelname endet oft auf den Variantentitel ("Produkt Default Title"): fuer Shopify abschneiden
+                $variantSuffix = self::trimmedOrNull($row['variant_title'] ?? null);
+                if ($role === 'title' && $targetValue !== null && $variantSuffix !== null && str_ends_with($targetValue, ' ' . $variantSuffix)) {
+                    $targetValue = trim(substr($targetValue, 0, -strlen(' ' . $variantSuffix)));
+                }
                 $source = $direction === 'shopify_to_target' ? $shopifyValue : $targetValue;
                 if ($source !== null) { // leerer Quellwert ueberschreibt nie
                     $changes[$role] = $source;

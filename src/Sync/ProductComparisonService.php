@@ -138,7 +138,8 @@ final class ProductComparisonService
                 }
             }
         }
-        $pairFieldsFor = static function (array $shopifyRecord, array $targetRecord) use ($pairRoles, $shopifyIdKey, $targetIdKey, $shopifyProductIdField, $variantCounts): array {
+        $pairFieldsFor = static function (array $shopifyRecord, array $targetRecord) use ($pairRoles, $shopifyIdKey, $targetIdKey, $shopifyProductIdField, $variantCounts, $shopifyVariantTitleField): array {
+            $variantTitle = $shopifyVariantTitleField !== null ? self::normalized($shopifyRecord[$shopifyVariantTitleField->key] ?? null) : null;
             $productId = $shopifyProductIdField !== null ? self::normalized($shopifyRecord[$shopifyProductIdField->key] ?? null) : null;
             $multiVariant = $productId !== null && ($variantCounts[$productId] ?? 0) > 1;
             $out = [
@@ -153,7 +154,10 @@ final class ProductComparisonService
                 $targetValue = self::normalized($targetRecord[$targetField->key] ?? null);
                 $out['shopify_' . $role] = $shopifyValue;
                 $out['target_' . $role] = $targetValue;
-                if ($shopifyValue !== $targetValue && !($role === 'title' && $multiVariant)) {
+                // Titel: die Mapping-Vorlage legt Kassenartikel als "<Titel> <Variantentitel>" an (bei Einzelprodukten
+                // "Produkt Default Title"). Das gilt als gleich und wird nicht als Abweichung gemeldet.
+                $sameTitle = $role === 'title' && $shopifyValue !== null && $variantTitle !== null && $targetValue === trim($shopifyValue . ' ' . $variantTitle);
+                if ($shopifyValue !== $targetValue && !$sameTitle && !($role === 'title' && $multiVariant)) {
                     $diffFlags[] = $role . '_diff';
                 }
             }
