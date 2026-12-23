@@ -112,6 +112,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'impor
     exit;
 }
 
+// -----------------------------------------------------------------------
+// POST (fetch/JSON): Stammdaten abgleichen (SKU/Barcode/Titel) -- ein kleiner Stapel je Aufruf, die Seite
+// ruft so lange erneut auf, bis nichts mehr uebrig ist (siehe Connect\Sync\ProductFieldSync). Richtung,
+// Felder und optional eine Auswahl (match_values, JSON) kommen vom Merchant; was tatsaechlich abweicht,
+// bestimmt der Server frisch aus dem Vergleich. "skip" = bereits versuchte Vergleichswerte.
+// -----------------------------------------------------------------------
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'sync_fields') {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    @set_time_limit(120);
+    $syncMatchValues = null;
+    if (isset($_POST['match_values'])) {
+        $decodedMatch = json_decode((string) $_POST['match_values'], true);
+        if (!is_array($decodedMatch)) {
+            echo json_encode(['error' => 'Ungültige Auswahl.']);
+            exit;
+        }
+        $syncMatchValues = array_values(array_map('strval', $decodedMatch));
+    }
+    $syncSkipDecoded = json_decode((string) ($_POST['skip'] ?? '[]'), true);
+    $syncOutcome = (new \Connect\Sync\ProductFieldSync($pdo, $factory))->run(
+        $shop,
+        (string) ($_POST['direction'] ?? ''),
+        array_values(array_map('strval', (array) ($_POST['roles'] ?? []))),
+        $syncMatchValues,
+        is_array($syncSkipDecoded) ? array_values(array_map('strval', $syncSkipDecoded)) : []
+    );
+    echo json_encode($syncOutcome, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    exit;
+}
+
 $flashMessage = null;
 $flashType = 'info';
 
@@ -275,6 +306,20 @@ foreach ($lengthProblems as $lengthProblem) {
     $totalCounts[$lengthProblem['key']] = $lengthProblem['count'];
     $filterOptions[$lengthProblem['key']] = $lengthProblem['label'];
 }
+
+// Abweichende Stammdaten (SKU/Barcode/Titel) je Rolle: eigener Filter + Zaehler, dazu die Faehigkeiten
+// fuer die Bedienleiste "Stammdaten abgleichen" (Connect\Sync\ProductFieldSync).
+$fieldDiffs = $report['field_diffs'] ?? [];
+$fieldDiffTotal = 0;
+foreach ($fieldDiffs as $fieldDiff) {
+    $totalCounts[$fieldDiff['key']] = $fieldDiff['count'];
+    $filterOptions[$fieldDiff['key']] = $fieldDiff['label'];
+    $fieldDiffTotal += $fieldDiff['count'];
+}
+$fieldSyncCaps = $fieldDiffTotal > 0 && $report['status'] === 'success'
+    ? (new \Connect\Sync\ProductFieldSync($pdo, $factory))->capabilities($shop)
+    : ['available' => false, 'message' => null, 'target_operation' => null, 'roles' => []];
+$fieldDiffKeys = array_column($fieldDiffs, 'key');
 
 // Suche (GET q): Produktname, Vergleichswert, SKU, Barcode, Variante. Die Zähler der Filterleiste
 // beziehen sich dann auf die Treffer, damit Suche und Filter zusammenpassen.
@@ -577,6 +622,60 @@ require __DIR__ . '/_header.php';
             </div>
         <?php endif; ?>
 
+        <?php // ---- Stammdaten abgleichen (SKU/Barcode/Titel), Connect\Sync\ProductFieldSync ---------------- ?>
+        <?php if ($fieldDiffTotal > 0 && $fieldSyncCaps['roles'] !== []): ?>
+            <?php $canWriteTargetFields = $fieldSyncCaps['target_operation'] !== null; ?>
+            <div class="col-12">
+                <div class="card" id="fieldsync-card">
+                    <div class="card-header"><h3 class="card-title"><?php echo \Connect\Ui\Icon::svg('refresh', 18, 'me-1'); ?>Stammdaten abgleichen</h3></div>
+                    <div class="card-body">
+                        <div class="row g-3 align-items-end">
+                            <div class="col-md-4">
+                                <label class="form-label" for="fs-direction">Richtung</label>
+                                <select id="fs-direction" class="form-select">
+                                    <option value="shopify_to_target" <?php echo $canWriteTargetFields ? '' : 'disabled'; ?>>Shopify → <?php echo $e($targetName); ?><?php echo $canWriteTargetFields ? '' : ' (noch nicht eingerichtet)'; ?></option>
+                                    <option value="target_to_shopify" <?php echo $canWriteTargetFields ? '' : 'selected'; ?>><?php echo $e($targetName); ?> → Shopify</option>
+                                </select>
+                            </div>
+                            <div class="col-md-8">
+                                <div class="form-label">Felder</div>
+                                <div class="d-flex flex-wrap gap-3">
+                                    <?php foreach ($fieldSyncCaps['roles'] as $fsRole => $fsInfo): ?>
+                                        <?php $fsCount = (int) ($totalCounts[$fsRole . '_diff'] ?? 0); ?>
+                                        <label class="form-check mb-0">
+                                            <input type="checkbox" class="form-check-input fs-role" value="<?php echo $e($fsRole); ?>" <?php echo $fsCount > 0 ? 'checked' : ''; ?>>
+                                            <span class="form-check-label"><?php echo $e($fsInfo['label']); ?> <span class="badge bg-secondary-lt ms-1"><?php echo $fsCount; ?></span></span>
+                                        </label>
+                                    <?php endforeach; ?>
+                                </div>
+                            </div>
+                            <div class="col-12 d-flex flex-wrap gap-2">
+                                <button type="button" class="btn btn-primary" id="fs-run-selected">Ausgewählte abgleichen</button>
+                                <button type="button" class="btn btn-outline-primary" id="fs-run-all">Alle abweichenden abgleichen</button>
+                                <span class="text-secondary small align-self-center">Auswahl: Haken in der ersten Spalte der Tabelle.</span>
+                            </div>
+                        </div>
+                        <div class="small text-secondary mt-3">
+                            Der Vergleichswert („<?php echo $e((string) $report['comparisonKey']); ?>“) wird nie geändert. Ein leerer Wert überschreibt nie einen vorhandenen.
+                            Der Titel wird nur bei Produkten mit einer Variante abgeglichen (in Shopify gehört er zum ganzen Produkt).
+                            <?php if (!$canWriteTargetFields): ?>
+                                <br>Ins <?php echo $e($targetName); ?> schreiben geht noch nicht: Im Connector Builder fehlt am Artikel die Operation „Stammdaten aktualisieren“.
+                            <?php endif; ?>
+                        </div>
+                        <div id="fs-box" class="mt-3" hidden>
+                            <div class="d-flex justify-content-between small mb-1"><span id="fs-status">Starte …</span><span id="fs-count"></span></div>
+                            <div class="progress progress-sm mb-2"><div id="fs-bar" class="progress-bar" style="width: 0%"></div></div>
+                            <div class="d-flex gap-2">
+                                <button type="button" id="fs-stop" class="btn btn-sm btn-outline-danger">Abbrechen</button>
+                                <a href="<?php echo $e($urlFor(['page' => 1])); ?>" id="fs-reload" class="btn btn-sm btn-primary" hidden>Liste aktualisieren</a>
+                            </div>
+                            <div id="fs-errors" class="small text-danger mt-2"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        <?php endif; ?>
+
         <div class="col-12">
             <div class="card">
                 <div class="card-header d-flex align-items-center justify-content-between w-100">
@@ -685,6 +784,9 @@ require __DIR__ . '/_header.php';
                                                     <input type="checkbox" name="selected[]" value="<?php echo $i; ?>" class="form-check-input row-checkbox" <?php echo $isPreselected ? 'checked' : ''; ?>>
                                                     <input type="hidden" name="match_value[<?php echo $i; ?>]" value="<?php echo htmlspecialchars((string) $row['match_value']); ?>">
                                                     <input type="hidden" name="missing_on[<?php echo $i; ?>]" value="<?php echo htmlspecialchars($missingOn); ?>">
+                                                <?php elseif ($fieldSyncCaps['roles'] !== [] && array_intersect($fieldDiffKeys, $row['flags']) !== [] && $row['match_value'] !== null): ?>
+                                                    <?php // Auswahl fuer "Stammdaten abgleichen" -- bewusst ohne name, wird per JS gelesen und nicht mit dem Import-Formular abgeschickt ?>
+                                                    <input type="checkbox" class="form-check-input fs-row" data-match="<?php echo $e((string) $row['match_value']); ?>" aria-label="Für Stammdaten-Abgleich auswählen">
                                                 <?php endif; ?>
                                             </td>
                                             <td>
@@ -701,8 +803,27 @@ require __DIR__ . '/_header.php';
                                                     <?php echo htmlspecialchars((string) ($row['match_value'] ?? '—')); ?>
                                                 <?php endif; ?>
                                             </td>
-                                            <?php if ($showSkuColumn): ?><td><?php echo $editableCell('sku', $row['sku']); ?></td><?php endif; ?>
-                                            <?php if ($showBarcodeColumn): ?><td><?php echo $editableCell('barcode', $row['barcode']); ?></td><?php endif; ?>
+                                            <?php // Bei abweichenden Stammdaten beide Werte zeigen (Shopify / Kassensystem) ?>
+                                            <?php if ($showSkuColumn): ?>
+                                                <td>
+                                                    <?php if (in_array('sku_diff', $row['flags'], true)): ?>
+                                                        <div class="text-nowrap" title="Shopify"><span class="text-secondary small">Shopify:</span> <?php echo $e($row['shopify_sku'] ?? '—'); ?></div>
+                                                        <div class="text-nowrap" title="<?php echo $e($targetName); ?>"><span class="text-secondary small"><?php echo $e($targetName); ?>:</span> <?php echo $e($row['target_sku'] ?? '—'); ?></div>
+                                                    <?php else: ?>
+                                                        <?php echo $editableCell('sku', $row['sku']); ?>
+                                                    <?php endif; ?>
+                                                </td>
+                                            <?php endif; ?>
+                                            <?php if ($showBarcodeColumn): ?>
+                                                <td>
+                                                    <?php if (in_array('barcode_diff', $row['flags'], true)): ?>
+                                                        <div class="text-nowrap" title="Shopify"><span class="text-secondary small">Shopify:</span> <?php echo $e($row['shopify_barcode'] ?? '—'); ?></div>
+                                                        <div class="text-nowrap" title="<?php echo $e($targetName); ?>"><span class="text-secondary small"><?php echo $e($targetName); ?>:</span> <?php echo $e($row['target_barcode'] ?? '—'); ?></div>
+                                                    <?php else: ?>
+                                                        <?php echo $editableCell('barcode', $row['barcode']); ?>
+                                                    <?php endif; ?>
+                                                </td>
+                                            <?php endif; ?>
                                             <?php if ($showPriceColumn): ?>
                                                 <td>
                                                     <?php echo $editableCell('price', $row['price']); ?>
@@ -846,5 +967,118 @@ require __DIR__ . '/_header.php';
         });
     })();
 </script>
+
+<?php if ($fieldDiffTotal > 0 && $fieldSyncCaps['roles'] !== []): ?>
+<script>
+    // Stammdaten abgleichen (SKU/Barcode/Titel): Stapel von je 10 Produkten (action=sync_fields), bis nichts
+    // mehr uebrig ist. Bereits versuchte Produkte werden mitgeschickt (skip), damit ein Fehlschlag nicht
+    // endlos wiederholt wird. Auswahl = Haken in der Tabelle, sonst "alle abweichenden".
+    (function () {
+        var card = document.getElementById('fieldsync-card');
+        if (!card) { return; }
+        var csrf = <?php echo json_encode((string) ($_SESSION['connect_csrf'] ?? '')); ?>;
+        var targetName = <?php echo json_encode($targetName); ?>;
+        var dirEl = document.getElementById('fs-direction');
+        var box = document.getElementById('fs-box');
+        var bar = document.getElementById('fs-bar');
+        var statusEl = document.getElementById('fs-status');
+        var countEl = document.getElementById('fs-count');
+        var errorsEl = document.getElementById('fs-errors');
+        var stopBtn = document.getElementById('fs-stop');
+        var reloadBtn = document.getElementById('fs-reload');
+        var btnSel = document.getElementById('fs-run-selected');
+        var btnAll = document.getElementById('fs-run-all');
+        var stopped = false;
+
+        // "alle auswaehlen" fuer die Stammdaten-Haken: Kopfzeile der ersten Spalte gibt es nicht, daher
+        // Doppelklick-frei ueber einen kleinen Link in der Bedienleiste
+        var selectLink = document.createElement('a');
+        selectLink.href = '#';
+        selectLink.className = 'small ms-2 align-self-center';
+        selectLink.textContent = 'Alle abweichenden auf dieser Seite auswählen';
+        btnAll.parentNode.appendChild(selectLink);
+        selectLink.addEventListener('click', function (ev) {
+            ev.preventDefault();
+            document.querySelectorAll('.fs-row').forEach(function (c) { c.checked = true; });
+        });
+
+        stopBtn.addEventListener('click', function () { stopped = true; stopBtn.disabled = true; statusEl.textContent = 'Wird nach dem aktuellen Durchgang angehalten …'; });
+
+        function run(selection) {
+            var roles = Array.prototype.map.call(card.querySelectorAll('.fs-role:checked'), function (c) { return c.value; });
+            if (!roles.length) { window.alert('Bitte mindestens ein Feld wählen.'); return; }
+            if (selection && !selection.length) { window.alert('Bitte zuerst Produkte in der Tabelle auswählen.'); return; }
+            var dir = dirEl.value;
+            var from = dir === 'shopify_to_target' ? 'Shopify' : targetName;
+            var to = dir === 'shopify_to_target' ? targetName : 'Shopify';
+            var names = Array.prototype.map.call(card.querySelectorAll('.fs-role:checked'), function (c) { return c.nextElementSibling.firstChild.textContent.trim(); });
+            var msg = (selection ? selection.length + ' ausgewählte Produkte' : 'Alle abweichenden Produkte') + ': ' + names.join(', ') + ' von ' + from + ' nach ' + to + ' übertragen?\n\n'
+                + 'Die Werte in ' + to + ' werden überschrieben. Der Vergleichswert bleibt unverändert, leere Werte überschreiben nichts.'
+                + (selection ? '' : '\nDas kann bei vielen Produkten einige Minuten dauern, die Seite bitte offen lassen.');
+            if (!window.confirm(msg)) { return; }
+
+            btnSel.disabled = true; btnAll.disabled = true;
+            var done = 0, failed = 0, attempted = [], failures = [], total = 0;
+            stopped = false;
+            stopBtn.disabled = false;
+            reloadBtn.hidden = true;
+            errorsEl.textContent = '';
+            box.hidden = false;
+            bar.className = 'progress-bar';
+            bar.style.width = '0%';
+            statusEl.textContent = 'Starte …';
+            countEl.textContent = '';
+
+            function finish(text, isError) {
+                statusEl.textContent = text;
+                bar.className = 'progress-bar ' + (isError ? 'bg-danger' : (failed > 0 ? 'bg-warning' : 'bg-success'));
+                stopBtn.disabled = true;
+                reloadBtn.hidden = false;
+                btnSel.disabled = false; btnAll.disabled = false;
+            }
+
+            function step() {
+                if (stopped) { finish('Angehalten: ' + done + ' übertragen' + (failed ? ', ' + failed + ' mit Fehler' : '') + '.', false); return; }
+                var body = new URLSearchParams();
+                body.set('action', 'sync_fields');
+                body.set('direction', dir);
+                roles.forEach(function (r) { body.append('roles[]', r); });
+                if (selection) { body.set('match_values', JSON.stringify(selection)); }
+                body.set('skip', JSON.stringify(attempted));
+                fetch(window.location.href, { method: 'POST', credentials: 'same-origin', headers: { 'X-CSRF-Token': csrf }, body: body })
+                    .then(function (r) { return r.json(); })
+                    .then(function (data) {
+                        if (data.error) { finish('Abgebrochen: ' + data.error, true); return; }
+                        if (total === 0) { total = data.results.length + data.remaining; }
+                        data.results.forEach(function (res) {
+                            attempted.push(res.match);
+                            if (res.success) { done++; } else { failed++; failures.push(res.label + ': ' + res.message); }
+                        });
+                        var processed = done + failed;
+                        bar.style.width = (total > 0 ? Math.min(100, Math.round(processed / total * 100)) : 100) + '%';
+                        countEl.textContent = processed + ' von ' + total;
+                        statusEl.textContent = 'Gleiche Stammdaten ab …';
+                        errorsEl.innerHTML = '';
+                        failures.slice(-10).forEach(function (line) { var d = document.createElement('div'); d.textContent = line; errorsEl.appendChild(d); });
+                        if (failures.length > 10) { var more = document.createElement('div'); more.textContent = '… und ' + (failures.length - 10) + ' weitere Fehler (Details in den Aktivitäten).'; errorsEl.appendChild(more); }
+                        if (data.remaining <= 0 || data.results.length === 0) {
+                            finish((total === 0 ? 'Nichts zu übertragen (Quellwerte leer oder bereits gleich).' : 'Fertig: ' + done + ' übertragen' + (failed ? ', ' + failed + ' mit Fehler' : '') + '.'), false);
+                        } else {
+                            step();
+                        }
+                    })
+                    .catch(function () { finish('Verbindung unterbrochen nach ' + done + ' Produkten. Du kannst neu starten, bereits übertragene werden übersprungen.', true); });
+            }
+            step();
+        }
+
+        btnAll.addEventListener('click', function () { run(null); });
+        btnSel.addEventListener('click', function () {
+            var picked = Array.prototype.map.call(document.querySelectorAll('.fs-row:checked'), function (c) { return c.dataset.match; });
+            run(picked);
+        });
+    })();
+</script>
+<?php endif; ?>
 
 <?php require __DIR__ . '/_footer.php'; ?>

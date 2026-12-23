@@ -73,7 +73,7 @@ $limit = 200;
 // Nutzer-Text). Der Filter steckt in jedem der drei Zweige, nicht in einer aeusseren Query --
 // sonst muesste MariaDB 5.5 die ganze Union samt Request/Response-Texten zwischenspeichern.
 $statusOptions = ['' => 'alle', 'error' => 'nur Fehler', 'problem' => 'Fehler und Teilweise', 'success' => 'nur Erfolg'];
-$categoryOptions = ['' => 'alle', 'Produkt-Import' => 'Produkt-Import', 'Lagerbestand' => 'Lagerbestand', 'Preis' => 'Preis',
+$categoryOptions = ['' => 'alle', 'Produkt-Import' => 'Produkt-Import', 'Lagerbestand' => 'Lagerbestand', 'Preis' => 'Preis', 'Stammdaten' => 'Stammdaten',
     'Übersetzung' => 'Übersetzung', 'Sync-Lauf' => 'Sync-Lauf', 'Webhook' => 'Webhook'];
 $statusFilter = (string) ($_GET['status'] ?? '');
 if (!isset($statusOptions[$statusFilter])) {
@@ -95,6 +95,7 @@ $activityCategorySql = match ($categoryFilter) {
     'Produkt-Import' => "operation LIKE 'create\\_%'",
     'Lagerbestand' => "operation = 'stock_update'",
     'Preis' => "operation = 'update_price'",
+    'Stammdaten' => "operation = 'update_fields'",
     'Übersetzung' => "operation = 'translate'",
     default => '1 = 0', // Sync-Lauf/Webhook: nicht in diesem Zweig
 };
@@ -127,6 +128,7 @@ $entriesStmt = $pdo->prepare(
                  WHEN operation LIKE 'create_%' THEN 'Produkt-Import'
                  WHEN operation = 'stock_update' THEN 'Lagerbestand'
                  WHEN operation = 'update_price' THEN 'Preis'
+                 WHEN operation = 'update_fields' THEN 'Stammdaten'
                  WHEN operation = 'translate' THEN 'Übersetzung'
                  ELSE operation
              END) COLLATE utf8mb4_unicode_ci AS category,

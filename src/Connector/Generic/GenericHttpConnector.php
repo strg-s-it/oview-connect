@@ -614,6 +614,18 @@ final class GenericHttpConnector implements ConnectorInterface
     }
 
     /**
+     * Ist die Operation ein schlichter JSON-Schreibzugriff (REST, ohne GraphQL-/XML-Vorlage)? Dann ist der
+     * Body genau die uebergebenen Felder -- nur so darf eine Operation fuer einen anderen Zweck mitbenutzt
+     * werden (z.B. "update_price" fuer SKU/Barcode, solange keine eigene Operation "update_fields" besteht).
+     */
+    public function hasPlainJsonOperation(string $objectKey, string $operationType): bool
+    {
+        $operation = $this->operationsByObjectAndType[$objectKey . ':' . $operationType] ?? null;
+
+        return $operation !== null && $this->requestFormat === 'json' && $operation->bodyTemplate === null;
+    }
+
+    /**
      * Freie GraphQL-Abfrage gegen den Endpunkt dieser Connection -- fuer einmalige
      * Admin-Hilfen (z.B. Shop-Felder: Metafields eines Produkts anzeigen, siehe
      * Connect\Sync\ShopFields::discoverMetafields()), nicht fuer den Sync-Betrieb.

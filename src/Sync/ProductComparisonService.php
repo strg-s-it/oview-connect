@@ -30,7 +30,7 @@ final class ProductComparisonService
     ) {}
 
     /**
-     * @return array{status: string, message: ?string, comparisonKey: ?string, rows: list<array{match_value: ?string, label: ?string, shopify_quantity: ?int, target_quantity: ?int, status: string, sku: ?string, barcode: ?string, price: ?string, variant_title: ?string, flags: list<string>, shopify_price: ?string, target_price: ?string, target_label: ?string}>, problems?: list<array{key: string, label: string, count: int}>, buffer?: int, prices_comparable?: bool, prices_gross?: bool, hidden_by_location?: int, location_missing?: bool}
+     * @return array{status: string, message: ?string, comparisonKey: ?string, rows: list<array{match_value: ?string, label: ?string, shopify_quantity: ?int, target_quantity: ?int, status: string, sku: ?string, barcode: ?string, price: ?string, variant_title: ?string, flags: list<string>, shopify_price: ?string, target_price: ?string, target_label: ?string, shopify_title: ?string, shopify_sku: ?string, target_sku: ?string, shopify_barcode: ?string, target_barcode: ?string, shopify_id: ?string, target_id: ?string, shopify_product_id: ?string, multi_variant: bool}>, problems?: list<array{key: string, label: string, count: int}>, field_diffs?: list<array{key: string, role: string, label: string, count: int}>, buffer?: int, prices_comparable?: bool, prices_gross?: bool, hidden_by_location?: int, location_missing?: bool}
      *         status: skipped | error | success
      */
     public function buildReport(string $shop): array
@@ -113,6 +113,54 @@ final class ProductComparisonService
                 ];
             }
         }
+
+        // Stammdaten-Abgleich (SKU/Barcode/Titel) fuer bereits zugeordnete Paare: je Rolle beide Werte,
+        // Abweichung als Flag "<rolle>_diff". Der gewaehlte Vergleichswert ist ausgenommen (er ist per
+        // Definition gleich und darf nie geaendert werden). Titel nur bei Produkten mit EINER Variante:
+        // der Shopify-Titel gehoert zum ganzen Produkt, ein Artikel im Kassensystem meist zu einer Variante.
+        $shopifyIdKey = self::identifierKey($context->shopifyObject);
+        $targetIdKey = self::identifierKey($context->targetObject);
+        $shopifyProductIdField = ProductMatchContext::fieldWithKey($context->shopifyObject, 'product_id');
+        $pairRoles = [];
+        foreach (['sku', 'barcode', 'title'] as $pairRole) {
+            $pairShopifyField = ProductMatchContext::fieldWithComparisonRole($context->shopifyObject, $pairRole);
+            $pairTargetField = ProductMatchContext::fieldWithComparisonRole($context->targetObject, $pairRole);
+            if ($pairShopifyField !== null && $pairTargetField !== null && $pairRole !== $context->comparisonKey) {
+                $pairRoles[$pairRole] = [$pairShopifyField, $pairTargetField];
+            }
+        }
+        $variantCounts = [];
+        if ($shopifyProductIdField !== null) {
+            foreach ($shopifyRecords as $countRecord) {
+                $countProductId = self::normalized($countRecord[$shopifyProductIdField->key] ?? null);
+                if (($countRecord['_status'] ?? 'active') !== 'orphaned' && $countProductId !== null) {
+                    $variantCounts[$countProductId] = ($variantCounts[$countProductId] ?? 0) + 1;
+                }
+            }
+        }
+        $pairFieldsFor = static function (array $shopifyRecord, array $targetRecord) use ($pairRoles, $shopifyIdKey, $targetIdKey, $shopifyProductIdField, $variantCounts): array {
+            $productId = $shopifyProductIdField !== null ? self::normalized($shopifyRecord[$shopifyProductIdField->key] ?? null) : null;
+            $multiVariant = $productId !== null && ($variantCounts[$productId] ?? 0) > 1;
+            $out = [
+                'shopify_id' => $shopifyIdKey !== null ? self::normalized($shopifyRecord[$shopifyIdKey] ?? null) : null,
+                'target_id' => $targetIdKey !== null ? self::normalized($targetRecord[$targetIdKey] ?? null) : null,
+                'shopify_product_id' => $productId,
+                'multi_variant' => $multiVariant,
+            ];
+            $diffFlags = [];
+            foreach ($pairRoles as $role => [$shopifyField, $targetField]) {
+                $shopifyValue = self::normalized($shopifyRecord[$shopifyField->key] ?? null);
+                $targetValue = self::normalized($targetRecord[$targetField->key] ?? null);
+                $out['shopify_' . $role] = $shopifyValue;
+                $out['target_' . $role] = $targetValue;
+                if ($shopifyValue !== $targetValue && !($role === 'title' && $multiVariant)) {
+                    $diffFlags[] = $role . '_diff';
+                }
+            }
+            $out['flags'] = $diffFlags;
+
+            return $out;
+        };
 
         // sku/barcode/price: Shopify-Wert bevorzugt (auf einer importierbaren
         // Zeile hat ohnehin nur EINE Seite einen Wert), Zielsystem als
@@ -266,6 +314,10 @@ final class ProductComparisonService
             $extra = $extraFieldsFor($record, $targetRecord);
             // Bezeichnung im Zielsystem (die Zeile zeigt sonst nur die Shopify-Bezeichnung)
             $extra['target_label'] = $targetLabel;
+            // Stammdaten beider Seiten + Abweichungs-Flags (SKU/Barcode/Titel), siehe $pairFieldsFor
+            $pair = $pairFieldsFor($record, $targetRecord);
+            $extra = array_merge($extra, array_diff_key($pair, ['flags' => true]));
+            $extra['flags'] = array_merge($extra['flags'] ?? [], $pair['flags']);
             // Preisvergleich auf derselben Basis wie Shopify (Brutto oder Netto, siehe targetPriceField())
             if ($shopifyPriceField !== null && $targetPriceField !== null) {
                 $extra['shopify_price'] = ShopStockRules::price($record[$shopifyPriceField->key] ?? null);
@@ -328,12 +380,25 @@ final class ProductComparisonService
             ];
         }
 
+        // Abweichende Stammdaten je Rolle (SKU/Barcode/Titel): eigene Filter, kein "Nicht abgleichbar"
+        $fieldDiffs = [];
+        $roleLabels = ['sku' => 'SKU', 'barcode' => 'Barcode', 'title' => 'Titel'];
+        foreach (array_keys($pairRoles) as $role) {
+            $fieldDiffs[] = [
+                'key' => $role . '_diff',
+                'role' => $role,
+                'label' => $roleLabels[$role] . ' weicht ab',
+                'count' => count(array_filter($rows, static fn (array $r): bool => in_array($role . '_diff', $r['flags'], true))),
+            ];
+        }
+
         return [
             'status' => 'success',
             'message' => null,
             'comparisonKey' => $context->comparisonKey,
             'rows' => $rows,
             'problems' => $problems,
+            'field_diffs' => $fieldDiffs,
             'hidden_by_location' => $hiddenByLocation,
             'location_missing' => $context->locationId === null || $context->locationId === '',
             'buffer' => $context->direction === 'target_to_shopify' ? $rules['buffer'] : 0,
@@ -368,9 +433,30 @@ final class ProductComparisonService
         return (string) $value;
     }
 
+    /** Wert getrimmt als String, leer = null (fuer den Stammdaten-Vergleich). */
+    private static function normalized(mixed $value): ?string
+    {
+        if ($value === null || is_array($value) || is_object($value)) {
+            return null;
+        }
+        $text = trim((string) $value);
+
+        return $text === '' ? null : $text;
+    }
+
+    /** Feldname der Kennung (Identifier) eines Objects, null wenn keines markiert ist. */
+    private static function identifierKey(\Connect\Connector\ObjectDefinition $object): ?string
+    {
+        try {
+            return ObjectCache::requireIdentifierField($object)->key;
+        } catch (\RuntimeException) {
+            return null;
+        }
+    }
+
     /**
-     * @param array{sku?: ?string, barcode?: ?string, price?: ?string, variant_title?: ?string, flags?: list<string>, shopify_price?: ?string, target_price?: ?string, target_label?: ?string} $extra
-     * @return array{match_value: ?string, label: ?string, shopify_quantity: ?int, target_quantity: ?int, status: string, sku: ?string, barcode: ?string, price: ?string, variant_title: ?string, flags: list<string>, shopify_price: ?string, target_price: ?string, target_label: ?string}
+     * @param array<string, mixed> $extra
+     * @return array{match_value: ?string, label: ?string, shopify_quantity: ?int, target_quantity: ?int, status: string, sku: ?string, barcode: ?string, price: ?string, variant_title: ?string, flags: list<string>, shopify_price: ?string, target_price: ?string, target_label: ?string, shopify_title: ?string, shopify_sku: ?string, target_sku: ?string, shopify_barcode: ?string, target_barcode: ?string, shopify_id: ?string, target_id: ?string, shopify_product_id: ?string, multi_variant: bool}
      */
     private static function row(?string $matchValue, ?string $label, ?int $shopifyQuantity, ?int $targetQuantity, string $status, array $extra = []): array
     {
@@ -388,6 +474,15 @@ final class ProductComparisonService
             'shopify_price' => $extra['shopify_price'] ?? null,
             'target_price' => $extra['target_price'] ?? null,
             'target_label' => $extra['target_label'] ?? null,
+            'shopify_title' => $extra['shopify_title'] ?? null,
+            'shopify_sku' => $extra['shopify_sku'] ?? null,
+            'target_sku' => $extra['target_sku'] ?? null,
+            'shopify_barcode' => $extra['shopify_barcode'] ?? null,
+            'target_barcode' => $extra['target_barcode'] ?? null,
+            'shopify_id' => $extra['shopify_id'] ?? null,
+            'target_id' => $extra['target_id'] ?? null,
+            'shopify_product_id' => $extra['shopify_product_id'] ?? null,
+            'multi_variant' => (bool) ($extra['multi_variant'] ?? false),
         ];
     }
 }
